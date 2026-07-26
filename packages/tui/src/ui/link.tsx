@@ -1,6 +1,6 @@
 import type { JSX } from "solid-js"
 import type { RGBA } from "@opentui/core"
-import open from "open"
+import { useTuiHost } from "../context/host"
 
 export interface LinkProps {
   href: string
@@ -16,6 +16,7 @@ export interface LinkProps {
  * Clicking anywhere on the link text opens the URL in the default browser.
  */
 export function Link(props: LinkProps) {
+  const host = useTuiHost()
   const displayText = props.children ?? props.href
 
   return (
@@ -25,7 +26,7 @@ export function Link(props: LinkProps) {
       width={props.width}
       wrapMode={props.wrapMode}
       onMouseUp={() => {
-        open(props.href).catch(() => {})
+        void host.openUrl(props.href)
       }}
     >
       {displayText}

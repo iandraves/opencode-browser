@@ -11,12 +11,15 @@
   },
   "exports": {
     ".": "./src/index.tsx",
+    "./application": "./src/application.tsx",
     "./builtins": "./src/feature-plugins/builtins.ts",
     "./config": "./src/config/index.tsx",
     "./context/args": "./src/context/args.tsx",
     "./context/epilogue": "./src/context/epilogue.tsx",
     "./context/exit": "./src/context/exit.tsx",
+    "./context/host": "./src/context/host.tsx",
     "./context/kv": "./src/context/kv.tsx",
+    "./context/persistence": "./src/context/persistence.tsx",
     "./context/project": "./src/context/project.tsx",
     "./context/runtime": "./src/context/runtime.tsx",
     "./context/sdk": "./src/context/sdk.tsx",
@@ -33,6 +36,7 @@
     "./keymap": "./src/keymap.tsx",
     "./prompt/display": "./src/prompt/display.ts",
     "./plugin/runtime": "./src/plugin/runtime.tsx",
+    "./plugin/builtin-host": "./src/plugin/builtin-host.ts",
     "./plugin/slots": "./src/plugin/slots.tsx",
     "./plugin/command-shim": "./src/plugin/command-shim.ts",
     "./parsers-config": "./src/parsers-config.ts",
@@ -45,7 +49,8 @@
     "./ui/spinner": "./src/ui/spinner.ts",
     "./ui/toast": "./src/ui/toast.tsx",
     "./component/spinner": "./src/component/spinner.tsx",
-    "./component/register-spinner": "./src/component/register-spinner.ts"
+    "./component/register-spinner": "./src/component/register-spinner.ts",
+    "./feature-plugins/sidebar/mcp": "./src/feature-plugins/sidebar/mcp.tsx"
   },
   "dependencies": {
     "@opencode-ai/core": "workspace:*",
@@ -63,7 +68,8 @@
     "opentui-spinner": "catalog:",
     "remeda": "catalog:",
     "strip-ansi": "7.1.2",
-    "solid-js": "catalog:"
+    "solid-js": "catalog:",
+    "string-width": "7.2.0"
   },
   "devDependencies": {
     "@tsconfig/bun": "catalog:",

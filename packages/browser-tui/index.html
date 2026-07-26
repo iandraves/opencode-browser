@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0a0a0a" />
+    <meta name="description" content="OpenCode TUI running entirely in the browser" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="data:," />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' data: https: http://localhost:* http://127.0.0.1:*; worker-src 'self' blob:; img-src 'self' data: blob:; media-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'"
+    />
+    <title>OpenCode Browser TUI</title>
+  </head>
+  <body>
+    <main id="opencode" aria-label="OpenCode terminal application"></main>
+    <noscript>OpenCode Browser TUI requires JavaScript.</noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

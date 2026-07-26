@@ -47,7 +47,7 @@ export function Logo() {
   }
 
   return (
-    <box>
+    <box id="opencode-logo">
       <For each={logo.left}>
         {(line, index) => (
           <box flexDirection="row" gap={1}>

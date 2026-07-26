@@ -4,7 +4,7 @@ import { createMemo, For, Match, Show, Switch, createSignal } from "solid-js"
 
 const id = "internal:sidebar-mcp"
 
-function View(props: { api: TuiPluginApi }) {
+export function McpSidebar(props: { api: TuiPluginApi }) {
   const [open, setOpen] = createSignal(true)
   const theme = () => props.api.theme.current
   const list = createMemo(() => props.api.state.mcp())
@@ -83,7 +83,7 @@ const tui: TuiPlugin = async (api) => {
     order: 200,
     slots: {
       sidebar_content() {
-        return <View api={api} />
+        return <McpSidebar api={api} />
       },
     },
   })

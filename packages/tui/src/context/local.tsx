@@ -8,11 +8,11 @@ import { useTuiPaths } from "./runtime"
 import { useArgs } from "./args"
 import { useSDK } from "./sdk"
 import { RGBA } from "@opentui/core"
-import { readJson, writeJsonAtomic } from "../util/persistence"
 import { useTheme } from "./theme"
 import { useToast } from "../ui/toast"
 import { useRoute } from "./route"
 import { usePermission } from "./permission"
+import { useTuiPersistence } from "./persistence"
 
 export type LocalTheme = {
   secondary: RGBA
@@ -60,6 +60,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const args = useArgs()
     const event = useEvent()
     const permission = usePermission()
+    const persistence = useTuiPersistence()
 
     function isModelValid(model: { providerID: string; modelID: string }) {
       const provider = sync.data.provider.find((item) => item.id === model.providerID)
@@ -172,14 +173,15 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           return
         }
         state.pending = false
-        void writeJsonAtomic(filePath, {
+        void persistence.writeJson(filePath, {
           recent: modelStore.recent,
           favorite: modelStore.favorite,
           variant: modelStore.variant,
         })
       }
 
-      readJson<unknown>(filePath)
+      persistence
+        .readJson<unknown>(filePath)
         .then((x) => {
           if (!x || typeof x !== "object") return
           const value = x as Record<string, unknown>
@@ -428,12 +430,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           return
         }
         state.pending = false
-        void writeJsonAtomic(filePath, {
+        void persistence.writeJson(filePath, {
           pinned: sessionStore.pinned,
         })
       }
 
-      readJson<unknown>(filePath)
+      persistence
+        .readJson<unknown>(filePath)
         .then((x) => {
           if (!x || typeof x !== "object") return
           const pinned = (x as Record<string, unknown>).pinned

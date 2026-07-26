@@ -4,7 +4,7 @@ import { createStore, produce, unwrap } from "solid-js/store"
 import type { AgentPart, FilePart, TextPart } from "@opencode-ai/sdk/v2"
 import { createSimpleContext } from "../context/helper"
 import { useTuiPaths } from "../context/runtime"
-import { appendText, readText, writeText } from "../util/persistence"
+import { useTuiPersistence } from "../context/persistence"
 
 export type PromptInfo = {
   input: string
@@ -50,14 +50,15 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
   name: "PromptHistory",
   init: () => {
     const paths = useTuiPaths()
+    const persistence = useTuiPersistence()
     const historyPath = path.join(paths.state, "prompt-history.jsonl")
     onMount(async () => {
-      const lines = parsePromptHistory(await readText(historyPath).catch(() => ""))
+      const lines = parsePromptHistory(await persistence.readText(historyPath).catch(() => ""))
       setStore("history", lines)
 
       // Rewrite valid retained entries to self-heal corruption and enforce the limit.
       if (lines.length > 0)
-        writeText(historyPath, lines.map((line) => JSON.stringify(line)).join("\n") + "\n").catch(() => {})
+        persistence.writeText(historyPath, lines.map((line) => JSON.stringify(line)).join("\n") + "\n").catch(() => {})
     })
 
     const [store, setStore] = createStore({
@@ -101,10 +102,12 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
         )
 
         if (trimmed) {
-          writeText(historyPath, store.history.map((line) => JSON.stringify(line)).join("\n") + "\n").catch(() => {})
+          persistence
+            .writeText(historyPath, store.history.map((line) => JSON.stringify(line)).join("\n") + "\n")
+            .catch(() => {})
           return
         }
-        appendText(historyPath, JSON.stringify(entry) + "\n").catch(() => {})
+        persistence.appendText(historyPath, JSON.stringify(entry) + "\n").catch(() => {})
       },
     }
   },

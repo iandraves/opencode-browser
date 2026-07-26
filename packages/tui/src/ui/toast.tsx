@@ -4,6 +4,7 @@ import { useTheme } from "../context/theme"
 import { useTerminalDimensions } from "@opentui/solid"
 import { SplitBorder } from "./border"
 import { TextAttributes } from "@opentui/core"
+import { unrefTimer } from "../util/timer"
 export type ToastOptions = {
   title?: string
   message: string
@@ -62,9 +63,11 @@ function init() {
       const toastOptions = { ...options, duration: options.duration ?? 5000 }
       setStore("currentToast", toastOptions)
       if (timeoutHandle) clearTimeout(timeoutHandle)
-      timeoutHandle = setTimeout(() => {
-        setStore("currentToast", null)
-      }, toastOptions.duration).unref()
+      timeoutHandle = unrefTimer(
+        setTimeout(() => {
+          setStore("currentToast", null)
+        }, toastOptions.duration),
+      )
     },
     error: (err: any) => {
       if (err instanceof Error)

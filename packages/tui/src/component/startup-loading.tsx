@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import { useTheme } from "../context/theme"
 import { Spinner } from "./spinner"
+import { unrefTimer } from "../util/timer"
 
 export function StartupLoading(props: { ready: () => boolean }) {
   const theme = useTheme().theme
@@ -25,10 +26,12 @@ export function StartupLoading(props: { ready: () => boolean }) {
         return
       }
 
-      hold = setTimeout(() => {
-        hold = undefined
-        setShow(false)
-      }, left).unref()
+      hold = unrefTimer(
+        setTimeout(() => {
+          hold = undefined
+          setShow(false)
+        }, left),
+      )
       return
     }
 
@@ -39,11 +42,13 @@ export function StartupLoading(props: { ready: () => boolean }) {
     if (show()) return
     if (wait) return
 
-    wait = setTimeout(() => {
-      wait = undefined
-      stamp = Date.now()
-      setShow(true)
-    }, 500).unref()
+    wait = unrefTimer(
+      setTimeout(() => {
+        wait = undefined
+        stamp = Date.now()
+        setShow(true)
+      }, 500),
+    )
   })
 
   onCleanup(() => {

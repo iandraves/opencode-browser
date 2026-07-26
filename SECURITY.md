@@ -1,47 +1,28 @@
-# Security
+# Security Policy
 
-## IMPORTANT
+## Supported Version
 
-We do not accept AI generated security reports. We receive a large number of
-these and we absolutely do not have the resources to review them all. If you
-submit one that will be an automatic ban from the project.
+Security fixes target the current `main` branch and the deployed GitHub Pages build.
 
-## Threat Model
+## Browser Threat Model
 
-### Overview
+OpenCode Browser TUI is a static application. It has no backend, shell, process execution, host filesystem access, Git runtime, or arbitrary agent network tool. Agent file operations are restricted to a virtual `/workspace` stored in IndexedDB.
 
-OpenCode is an AI-powered coding assistant that runs locally on your machine. It provides an agent system with access to powerful tools including shell execution, file operations, and web access.
+Model prompts, attachments, tool results, and API keys are sent directly from the browser to the provider selected by the user. Provider availability and data handling are governed by that provider. Endpoints must support browser CORS.
 
-### No Sandbox
+Provider credentials are encrypted at rest where durable browser storage is supported. The encryption key and ciphertext live in the same browser origin, so this protects against accidental disclosure rather than code already executing on that origin. GitHub Pages project sites share a `github.io` origin and WebKit does not reliably persist the non-extractable vault key; credentials are session-only in those environments.
 
-OpenCode does **not** sandbox the agent. The permission system exists as a UX feature to help users stay aware of what actions the agent is taking - it prompts for confirmation before executing commands, writing files, etc. However, it is not designed to provide security isolation.
+The content security policy permits only same-origin scripts and workers, but GitHub Pages cannot set response-header-only controls such as `frame-ancestors`, COOP, or COEP. A dedicated hostname on a host that supports security headers provides stronger origin isolation.
 
-If you need true isolation, run OpenCode inside a Docker container or VM.
+## Reporting A Vulnerability
 
-### Server Mode
+Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/iandraves/opencode-browser/security/advisories/new). Include the affected browser, a minimal reproduction, the expected impact, and sanitized diagnostics. Never include a real provider API key or private workspace content.
 
-Server mode is opt-in only. When enabled, set `OPENCODE_SERVER_PASSWORD` to require HTTP Basic Auth. Without this, the server runs unauthenticated (with a warning). It is the end user's responsibility to secure the server - any functionality it provides is not a vulnerability.
+For vulnerabilities in upstream OpenCode outside the browser runtime, report them to [anomalyco/opencode](https://github.com/anomalyco/opencode/security/advisories/new).
 
-### Out of Scope
+## Out Of Scope
 
-| Category                        | Rationale                                                               |
-| ------------------------------- | ----------------------------------------------------------------------- |
-| **Server access when opted-in** | If you enable server mode, API access is expected behavior              |
-| **Sandbox escapes**             | The permission system is not a sandbox (see above)                      |
-| **LLM provider data handling**  | Data sent to your configured LLM provider is governed by their policies |
-| **MCP server behavior**         | External MCP servers you configure are outside our trust boundary       |
-| **Malicious config files**      | Users control their own config; modifying it is not an attack vector    |
-
----
-
-# Reporting Security Issues
-
-We appreciate your efforts to responsibly disclose your findings, and will make every effort to acknowledge your contributions.
-
-To report a security issue, please use the GitHub Security Advisory ["Report a Vulnerability"](https://github.com/anomalyco/opencode/security/advisories/new) tab.
-
-The team will send a response indicating the next steps in handling your report. After the initial reply to your report, the security team will keep you informed of the progress towards a fix and full announcement, and may ask for additional information or guidance.
-
-## Escalation
-
-If you do not receive an acknowledgement of your report within 6 business days, you may send an email to security@anoma.ly
+- A provider rejecting browser requests or omitting CORS headers
+- Provider-side retention, billing, account, or model behavior
+- Code intentionally executed through browser developer tools on the application origin
+- Data exposure after a user installs a malicious browser extension with access to the site

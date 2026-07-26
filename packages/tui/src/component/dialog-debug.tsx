@@ -1,6 +1,5 @@
 import { TextAttributes } from "@opentui/core"
 import { createMemo, createSignal, For } from "solid-js"
-import { InstallationChannel, InstallationVersion } from "@opencode-ai/core/installation/version"
 import { useTheme } from "../context/theme"
 import { useDialog } from "../ui/dialog"
 import { useRoute } from "../context/route"
@@ -8,7 +7,7 @@ import { useLocal } from "../context/local"
 import { useClipboard } from "../context/clipboard"
 import { useToast } from "../ui/toast"
 import { useBindings } from "../keymap"
-import { describeOS, describeTerminal } from "../util/system"
+import { useTuiHost } from "../context/host"
 
 export function DialogDebug() {
   const { theme } = useTheme()
@@ -18,16 +17,17 @@ export function DialogDebug() {
   const clipboard = useClipboard()
   const toast = useToast()
   const [copied, setCopied] = createSignal(false)
+  const host = useTuiHost()
 
   dialog.setSize("large")
 
   const entries = createMemo(() => {
     const model = local.model.current()
     return [
-      { label: "Version", value: `${InstallationVersion} (${InstallationChannel})` },
+      { label: "Version", value: `${host.build.version} (${host.build.channel})` },
       { label: "Date", value: new Date().toISOString() },
-      { label: "OS", value: describeOS() },
-      { label: "Terminal", value: describeTerminal() },
+      { label: "OS", value: host.system.os },
+      { label: "Terminal", value: host.system.terminal },
       { label: "Session ID", value: route.data.type === "session" ? route.data.sessionID : "n/a" },
       { label: "Model", value: model ? `${model.providerID}/${model.modelID}` : "n/a" },
     ]

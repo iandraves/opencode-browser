@@ -3,7 +3,7 @@ import { onMount } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createSimpleContext } from "../context/helper"
 import { useTuiPaths } from "../context/runtime"
-import { appendText, readText, writeText } from "../util/persistence"
+import { useTuiPersistence } from "../context/persistence"
 
 type FrecencyEntry = { path: string; frequency: number; lastOpen: number }
 
@@ -39,9 +39,10 @@ export const { use: useFrecency, provider: FrecencyProvider } = createSimpleCont
   name: "Frecency",
   init: () => {
     const paths = useTuiPaths()
+    const persistence = useTuiPersistence()
     const frecencyPath = path.join(paths.state, "frecency.jsonl")
     onMount(async () => {
-      const lines = parseFrecency(await readText(frecencyPath).catch(() => ""))
+      const lines = parseFrecency(await persistence.readText(frecencyPath).catch(() => ""))
       setStore(
         "data",
         Object.fromEntries(
@@ -49,7 +50,9 @@ export const { use: useFrecency, provider: FrecencyProvider } = createSimpleCont
         ),
       )
       if (lines.length > 0)
-        writeText(frecencyPath, lines.map((entry) => JSON.stringify(entry)).join("\n") + "\n").catch(() => {})
+        persistence
+          .writeText(frecencyPath, lines.map((entry) => JSON.stringify(entry)).join("\n") + "\n")
+          .catch(() => {})
     })
 
     const [store, setStore] = createStore({ data: {} as Record<string, { frequency: number; lastOpen: number }> })
@@ -58,17 +61,19 @@ export const { use: useFrecency, provider: FrecencyProvider } = createSimpleCont
       const absolutePath = path.resolve(paths.cwd, filePath)
       const newEntry = { frequency: (store.data[absolutePath]?.frequency || 0) + 1, lastOpen: Date.now() }
       setStore("data", absolutePath, newEntry)
-      appendText(frecencyPath, JSON.stringify({ path: absolutePath, ...newEntry }) + "\n").catch(() => {})
+      persistence.appendText(frecencyPath, JSON.stringify({ path: absolutePath, ...newEntry }) + "\n").catch(() => {})
 
       if (Object.keys(store.data).length <= MAX_FRECENCY_ENTRIES) return
       const sorted = Object.entries(store.data)
         .sort(([, a], [, b]) => b.lastOpen - a.lastOpen)
         .slice(0, MAX_FRECENCY_ENTRIES)
       setStore("data", Object.fromEntries(sorted))
-      writeText(
-        frecencyPath,
-        sorted.map(([entryPath, entry]) => JSON.stringify({ path: entryPath, ...entry })).join("\n") + "\n",
-      ).catch(() => {})
+      persistence
+        .writeText(
+          frecencyPath,
+          sorted.map(([entryPath, entry]) => JSON.stringify({ path: entryPath, ...entry })).join("\n") + "\n",
+        )
+        .catch(() => {})
     }
 
     return {

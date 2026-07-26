@@ -1,29 +1,17 @@
-### Issue for this PR
+## Summary
 
-Closes #
+Describe the behavior changed by this pull request and why.
 
-### Type of change
+## Verification
 
-- [ ] Bug fix
-- [ ] New feature
-- [ ] Refactor / code improvement
-- [ ] Documentation
+List the commands, browsers, and manual scenarios used to verify the change.
 
-### What does this PR do?
+## Screenshots
 
-Please provide a description of the issue, the changes you made to fix it, and why they work. It is expected that you understand why your changes work and if you do not understand why at least say as much so a maintainer knows how much to value the PR.
+Include before and after screenshots for visible UI changes.
 
-**If you paste a large clearly AI generated description here your PR may be IGNORED or CLOSED!**
+## Checklist
 
-### How did you verify your code works?
-
-### Screenshots / recordings
-
-_If this is a UI change, please include a screenshot or recording._
-
-### Checklist
-
-- [ ] I have tested my changes locally
-- [ ] I have not included unrelated changes in this PR
-
-_If you do not follow this template your PR will be automatically rejected._
+- [ ] Browser TUI and shared TUI typechecks pass
+- [ ] Relevant unit and cross-browser tests pass
+- [ ] No credentials, provider responses, or workspace data are committed

@@ -1,26 +1,10 @@
-import { readFile } from "node:fs/promises"
-import path from "node:path"
+import type { TuiHost } from "../../context/host"
 
-export type LocalFiles = Readonly<{
-  readText(path: string): Promise<string>
-  readBytes(path: string): Promise<Uint8Array>
-  mime(path: string): Promise<string>
-}>
+export type LocalFiles = NonNullable<TuiHost["localFiles"]>
 
 export type LocalAttachment =
   | Readonly<{ type: "text"; mime: "image/svg+xml"; content: string }>
   | Readonly<{ type: "binary"; mime: string; content: Uint8Array }>
-
-export function readLocalAttachment(file: string) {
-  return readLocalAttachmentWith(
-    {
-      readText: (value) => readFile(value, "utf8"),
-      readBytes: (value) => readFile(value),
-      mime: async (value) => mimeTypes[path.extname(value).toLowerCase()] ?? "application/octet-stream",
-    },
-    file,
-  )
-}
 
 const mimeTypes: Record<string, string> = {
   ".avif": "image/avif",
@@ -31,6 +15,12 @@ const mimeTypes: Record<string, string> = {
   ".png": "image/png",
   ".svg": "image/svg+xml",
   ".webp": "image/webp",
+}
+
+export function localAttachmentMime(filePath: string) {
+  const filename = filePath.replaceAll("\\", "/").split("/").at(-1) ?? filePath
+  const index = filename.lastIndexOf(".")
+  return mimeTypes[index === -1 ? "" : filename.slice(index).toLowerCase()] ?? "application/octet-stream"
 }
 
 export async function readLocalAttachmentWith(files: LocalFiles, path: string): Promise<LocalAttachment | undefined> {

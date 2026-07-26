@@ -16,7 +16,6 @@ import {
 } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import path from "node:path"
-import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
 import { useProject } from "../../context/project"
 import { useSync } from "../../context/sync"
@@ -43,7 +42,7 @@ import { webSearchProviderLabel } from "../../util/tool-display"
 import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useSDK } from "../../context/sdk"
 import { useEditorContext } from "../../context/editor"
-import { openEditor } from "../../editor"
+import { useTuiHost } from "../../context/host"
 import { useDialog } from "../../ui/dialog"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { TodoItem } from "../../component/todo-item"
@@ -63,7 +62,6 @@ import { useKV } from "../../context/kv.tsx"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
 import { useEpilogue } from "../../context/epilogue"
-import { normalizePath } from "../../util/path"
 import { PermissionPrompt } from "./permission"
 import { QuestionPrompt } from "./question"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
@@ -176,11 +174,12 @@ function use() {
 }
 
 export function Session() {
+  const host = useTuiHost()
   const setEpilogue = useEpilogue()
   const clipboard = useClipboard()
   const writeExport = async (file: string, content: string) => {
-    await mkdir(path.dirname(file), { recursive: true })
-    await writeFile(file, content)
+    if (!host.writeTextFile) throw new Error("File export is not available")
+    await host.writeTextFile(file, content)
   }
   const pluginRuntime = usePluginRuntime()
   const route = useRouteData("session")
@@ -234,6 +233,10 @@ export function Session() {
   })
   const visible = createMemo(() => !session()?.parentID && permissions().length === 0 && questions().length === 0)
   const disabled = createMemo(() => permissions().length > 0 || questions().length > 0)
+  const promptDisabled = createMemo(
+    () =>
+      disabled() || (!host.capabilities.promptWhileBusy && sync.data.session_status[route.sessionID]?.type === "busy"),
+  )
 
   const pending = createMemo(() => {
     const completed = messages().findLast((x) => x.role === "assistant" && x.time.completed)?.id
@@ -461,7 +464,7 @@ export function Session() {
       value: "session.share",
       suggested: route.type === "session",
       category: "Session",
-      enabled: sync.data.config.share !== "disabled",
+      enabled: host.capabilities.advancedSessionActions && sync.data.config.share !== "disabled",
       slash: {
         name: "share",
       },
@@ -533,6 +536,7 @@ export function Session() {
       title: "Fork session",
       value: "session.fork",
       category: "Session",
+      enabled: host.capabilities.advancedSessionActions,
       slash: {
         name: "fork",
       },
@@ -555,6 +559,7 @@ export function Session() {
       title: "Compact session",
       value: "session.compact",
       category: "Session",
+      enabled: host.capabilities.advancedSessionActions,
       slash: {
         name: "compact",
         aliases: ["summarize"],
@@ -581,7 +586,7 @@ export function Session() {
       title: "Unshare session",
       value: "session.unshare",
       category: "Session",
-      enabled: !!session()?.share?.url,
+      enabled: host.capabilities.advancedSessionActions && !!session()?.share?.url,
       slash: {
         name: "unshare",
       },
@@ -604,6 +609,7 @@ export function Session() {
       title: "Undo previous message",
       value: "session.undo",
       category: "Session",
+      enabled: host.capabilities.advancedSessionActions,
       slash: {
         name: "undo",
       },
@@ -641,7 +647,7 @@ export function Session() {
       title: "Redo",
       value: "session.redo",
       category: "Session",
-      enabled: !!session()?.revert?.messageID,
+      enabled: host.capabilities.advancedSessionActions && !!session()?.revert?.messageID,
       slash: {
         name: "redo",
       },
@@ -979,8 +985,7 @@ export function Session() {
 
           if (options.openWithoutSaving) {
             // Just open in editor without saving
-            await openEditor({
-              renderer,
+            await host.editText?.({
               value: transcript,
               cwd:
                 (project.instance.path().worktree === "/" ? undefined : project.instance.path().worktree) ||
@@ -995,8 +1000,7 @@ export function Session() {
             await writeExport(filepath, transcript)
 
             // Open with EDITOR if available
-            const result = await openEditor({
-              renderer,
+            const result = await host.editText?.({
               value: transcript,
               cwd:
                 (project.instance.path().worktree === "/" ? undefined : project.instance.path().worktree) ||
@@ -1301,14 +1305,14 @@ export function Session() {
                     mode="replace"
                     session_id={route.sessionID}
                     visible={visible()}
-                    disabled={disabled()}
+                    disabled={promptDisabled()}
                     on_submit={toBottom}
                     ref={bind}
                   >
                     <Prompt
                       visible={visible()}
                       ref={bind}
-                      disabled={disabled()}
+                      disabled={promptDisabled()}
                       onSubmit={() => {
                         toBottom()
                       }}
@@ -2586,12 +2590,11 @@ function Skill(props: ToolProps) {
 
 function Diagnostics(props: { diagnostics: unknown; filePath: string }) {
   const { theme } = useTheme()
+  const host = useTuiHost()
   const terminalEnvironment = useTuiTerminalEnvironment()
   const errors = createMemo(() => {
-    const normalized = normalizePath(
-      typeof props.filePath === "string" ? props.filePath : "",
-      terminalEnvironment.platform,
-    )
+    const filePath = typeof props.filePath === "string" ? props.filePath : ""
+    const normalized = host.normalizePath?.(filePath, terminalEnvironment.platform) ?? filePath
     return parseDiagnostics(props.diagnostics, normalized)
   })
 

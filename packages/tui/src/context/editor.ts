@@ -4,7 +4,6 @@ import { Option, Schema, SchemaGetter } from "effect"
 import { isRecord } from "../util/record"
 import { useTuiPaths } from "./runtime"
 import { createSimpleContext } from "./helper"
-import { editorIntegration } from "../editor"
 
 const MCP_PROTOCOL_VERSION = "2025-11-25"
 
@@ -109,16 +108,27 @@ export type EditorIntegration = Readonly<{
   selection?(directory: string): Promise<unknown>
 }>
 
+export type EditorEnvironment = Readonly<{
+  claudeCodeSsePort?: string
+  opencodeEditorSsePort?: string
+  zedTerm?: string
+  termProgram?: string
+}>
+
 export const { use: useEditorContext, provider: EditorContextProvider } = createSimpleContext({
   name: "EditorContext",
-  init: (props: { integration?: EditorIntegration; WebSocketImpl?: typeof WebSocket }) => {
+  init: (props: {
+    integration?: EditorIntegration
+    environment?: EditorEnvironment
+    WebSocketImpl?: typeof WebSocket
+  }) => {
     const paths = useTuiPaths()
-    const editor = props.integration ?? editorIntegration
-    const value = process.env.CLAUDE_CODE_SSE_PORT || process.env.OPENCODE_EDITOR_SSE_PORT
+    const editor = props.integration ?? {}
+    const value = props.environment?.claudeCodeSsePort || props.environment?.opencodeEditorSsePort
     const parsedPort = value ? Number.parseInt(value, 10) : undefined
     const port =
       parsedPort && Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : undefined
-    const zedTerminal = process.env.ZED_TERM === "true" || process.env.TERM_PROGRAM?.toLowerCase() === "zed"
+    const zedTerminal = props.environment?.zedTerm === "true" || props.environment?.termProgram?.toLowerCase() === "zed"
     const mentionListeners = new Set<(mention: EditorMention) => void>()
     const WebSocketImpl = props.WebSocketImpl ?? WebSocket
     const [store, setStore] = createStore<{

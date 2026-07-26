@@ -12,9 +12,8 @@ import type { CommandContext } from "@opentui/keymap"
 import { createEffect, createMemo, onMount, createSignal, onCleanup, on, Show, Switch, Match } from "solid-js"
 import { registerOpencodeSpinner } from "../register-spinner"
 import path from "path"
-import { fileURLToPath } from "url"
+import { fileURLToPath } from "../../util/file-url"
 import { useLocal } from "../../context/local"
-import { Flag } from "@opencode-ai/core/flag/flag"
 import { tint, useTheme } from "../../context/theme"
 import { EmptyBorder, SplitBorder } from "../../ui/border"
 import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
@@ -26,7 +25,7 @@ import { useProject } from "../../context/project"
 import { useSync } from "../../context/sync"
 import { useEvent } from "../../context/event"
 import { editorSelectionKey, useEditorContext, type EditorSelection } from "../../context/editor"
-import { normalizePromptContent, openEditor } from "../../editor"
+import { normalizePromptContent } from "../../util/prompt"
 import { useExit } from "../../context/exit"
 import { promptOffsetWidth } from "../../prompt/display"
 import { createStore, produce, unwrap } from "solid-js/store"
@@ -55,8 +54,10 @@ import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut, useLeaderActive, u
 import { useTuiConfig } from "../../config"
 import { usePromptWorkspace } from "./workspace"
 import { usePromptMove } from "./move"
-import { readLocalAttachment } from "./local-attachment"
+import { readLocalAttachmentWith } from "./local-attachment"
 import { useLocation } from "../../context/location"
+import { useTuiHost } from "../../context/host"
+import { stringWidth } from "../../util/string-width"
 
 registerOpencodeSpinner()
 
@@ -141,6 +142,7 @@ function formatEditorContext(selection: EditorSelection) {
 let stashed: { prompt: PromptInfo; cursor: number } | undefined
 
 export function Prompt(props: PromptProps) {
+  const host = useTuiHost()
   let input: TextareaRenderable
   let anchor: BoxRenderable
   const [inputTarget, setInputTarget] = createSignal<TextareaRenderable | undefined>()
@@ -438,8 +440,7 @@ export function Prompt(props: PromptProps) {
           const nonTextParts = store.prompt.parts.filter((p) => p.type !== "text")
 
           const value = text
-          const content = await openEditor({
-            renderer,
+          const content = await host.editText?.({
             value,
             cwd:
               (project.instance.path().worktree === "/" ? undefined : project.instance.path().worktree) ||
@@ -508,7 +509,7 @@ export function Prompt(props: PromptProps) {
             parts: updatedNonTextParts,
           })
           restoreExtmarksFromParts(updatedNonTextParts)
-          input.cursorOffset = Bun.stringWidth(normalized)
+          input.cursorOffset = stringWidth(normalized)
         },
       },
       {
@@ -536,7 +537,7 @@ export function Prompt(props: PromptProps) {
         desc: "Change the workspace for the session",
         name: "workspace.set",
         category: "Session",
-        enabled: Flag.OPENCODE_EXPERIMENTAL_WORKSPACES,
+        enabled: host.capabilities.workspaces,
         slashName: "warp",
         run: () => {
           workspace.open()
@@ -820,6 +821,7 @@ export function Prompt(props: PromptProps) {
         return (
           inputTarget() !== undefined &&
           !props.disabled &&
+          host.capabilities.shell &&
           store.mode === "normal" &&
           !auto()?.visible &&
           input?.visualCursor.offset === 0
@@ -880,7 +882,7 @@ export function Prompt(props: PromptProps) {
             if (!item) return false
             input.setText(item.input)
             setStore("prompt", item)
-            setStore("mode", item.mode ?? "normal")
+            setStore("mode", host.capabilities.shell ? (item.mode ?? "normal") : "normal")
             restoreExtmarksFromParts(item.parts)
             input.cursorOffset = 0
           },
@@ -916,7 +918,7 @@ export function Prompt(props: PromptProps) {
             if (!item) return false
             input.setText(item.input)
             setStore("prompt", item)
-            setStore("mode", item.mode ?? "normal")
+            setStore("mode", host.capabilities.shell ? (item.mode ?? "normal") : "normal")
             restoreExtmarksFromParts(item.parts)
             input.cursorOffset = input.plainText.length
           },
@@ -1184,8 +1186,8 @@ export function Prompt(props: PromptProps) {
     const pastedContent = normalizedText.trim()
     const filepath = pastedFilepath(pastedContent, terminalEnvironment.platform)
     const isUrl = /^(https?):\/\//.test(filepath)
-    if (!isUrl) {
-      const attachment = await readLocalAttachment(filepath)
+    if (!isUrl && host.localFiles) {
+      const attachment = await readLocalAttachmentWith(host.localFiles, filepath)
       const filename = path.basename(filepath)
       if (attachment?.type === "text") {
         pasteText(attachment.content, `[SVG: ${filename ?? "image"}]`)
@@ -1482,6 +1484,7 @@ export function Prompt(props: PromptProps) {
           </box>
         </box>
         <box
+          id="prompt-bottom-edge"
           height={1}
           border={["left"]}
           borderColor={borderHighlight()}
@@ -1491,6 +1494,7 @@ export function Prompt(props: PromptProps) {
           }}
         >
           <box
+            id="prompt-bottom-fill"
             height={1}
             border={["bottom"]}
             borderColor={theme.backgroundElement}

@@ -1,11 +1,11 @@
 import { RGBA, TextAttributes } from "@opentui/core"
-import open from "open"
 import { createSignal } from "solid-js"
 import { selectedForeground, useTheme } from "../context/theme"
 import { useDialog, type DialogContext } from "../ui/dialog"
 import { Link } from "../ui/link"
 import { BgPulse } from "./bg-pulse"
 import { useBindings } from "../keymap"
+import { useTuiHost, type TuiHost } from "../context/host"
 
 const GO_URL = "https://opencode.ai/go"
 const PAD_X = 3
@@ -20,8 +20,8 @@ export type DialogRetryActionProps = {
   onClose?: (dontShowAgain?: boolean) => void
 }
 
-function runAction(props: DialogRetryActionProps, dialog: ReturnType<typeof useDialog>) {
-  if (props.link) open(props.link).catch(() => {})
+function runAction(props: DialogRetryActionProps, dialog: ReturnType<typeof useDialog>, host: TuiHost) {
+  if (props.link) void host.openUrl(props.link)
   props.onClose?.()
   dialog.clear()
 }
@@ -38,6 +38,7 @@ function panelOverlay(color: RGBA) {
 
 export function DialogRetryAction(props: DialogRetryActionProps) {
   const dialog = useDialog()
+  const host = useTuiHost()
   const { theme } = useTheme()
   const fg = selectedForeground(theme)
   const showGoTreatment = () => props.link === GO_URL
@@ -69,7 +70,7 @@ export function DialogRetryAction(props: DialogRetryActionProps) {
         desc: "Confirm retry option",
         group: "Dialog",
         cmd: () => {
-          if (selected() === "action") runAction(props, dialog)
+          if (selected() === "action") runAction(props, dialog, host)
           else dismiss(props, dialog)
         },
       },
@@ -131,7 +132,7 @@ export function DialogRetryAction(props: DialogRetryActionProps) {
             paddingRight={2}
             backgroundColor={selected() === "action" ? theme.primary : RGBA.fromInts(0, 0, 0, 0)}
             onMouseOver={() => setSelected("action")}
-            onMouseUp={() => runAction(props, dialog)}
+            onMouseUp={() => runAction(props, dialog, host)}
           >
             <text
               fg={selected() === "action" ? fg : theme.text}

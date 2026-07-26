@@ -3,7 +3,7 @@ import { onMount } from "solid-js"
 import { createStore, produce, unwrap } from "solid-js/store"
 import { createSimpleContext } from "../context/helper"
 import { useTuiPaths } from "../context/runtime"
-import { appendText, readText, writeText } from "../util/persistence"
+import { useTuiPersistence } from "../context/persistence"
 import type { PromptInfo } from "./history"
 
 export type StashEntry = {
@@ -33,12 +33,13 @@ export const { use: usePromptStash, provider: PromptStashProvider } = createSimp
   name: "PromptStash",
   init: () => {
     const paths = useTuiPaths()
+    const persistence = useTuiPersistence()
     const stashPath = path.join(paths.state, "prompt-stash.jsonl")
     onMount(async () => {
-      const lines = parsePromptStash(await readText(stashPath).catch(() => ""))
+      const lines = parsePromptStash(await persistence.readText(stashPath).catch(() => ""))
       setStore("entries", lines)
       if (lines.length > 0)
-        writeText(stashPath, lines.map((line) => JSON.stringify(line)).join("\n") + "\n").catch(() => {})
+        persistence.writeText(stashPath, lines.map((line) => JSON.stringify(line)).join("\n") + "\n").catch(() => {})
     })
 
     const [store, setStore] = createStore({ entries: [] as StashEntry[] })
@@ -61,28 +62,34 @@ export const { use: usePromptStash, provider: PromptStashProvider } = createSimp
         )
 
         if (trimmed) {
-          writeText(stashPath, store.entries.map((line) => JSON.stringify(line)).join("\n") + "\n").catch(() => {})
+          persistence
+            .writeText(stashPath, store.entries.map((line) => JSON.stringify(line)).join("\n") + "\n")
+            .catch(() => {})
           return
         }
-        appendText(stashPath, JSON.stringify(stash) + "\n").catch(() => {})
+        persistence.appendText(stashPath, JSON.stringify(stash) + "\n").catch(() => {})
       },
       pop() {
         if (store.entries.length === 0) return undefined
         const entry = store.entries[store.entries.length - 1]
         setStore(produce((draft) => void draft.entries.pop()))
-        writeText(
-          stashPath,
-          store.entries.length > 0 ? store.entries.map((line) => JSON.stringify(line)).join("\n") + "\n" : "",
-        ).catch(() => {})
+        persistence
+          .writeText(
+            stashPath,
+            store.entries.length > 0 ? store.entries.map((line) => JSON.stringify(line)).join("\n") + "\n" : "",
+          )
+          .catch(() => {})
         return entry
       },
       remove(index: number) {
         if (index < 0 || index >= store.entries.length) return
         setStore(produce((draft) => void draft.entries.splice(index, 1)))
-        writeText(
-          stashPath,
-          store.entries.length > 0 ? store.entries.map((line) => JSON.stringify(line)).join("\n") + "\n" : "",
-        ).catch(() => {})
+        persistence
+          .writeText(
+            stashPath,
+            store.entries.length > 0 ? store.entries.map((line) => JSON.stringify(line)).join("\n") + "\n" : "",
+          )
+          .catch(() => {})
       },
     }
   },

@@ -1,19 +1,19 @@
-name: 🚀 Feature Request
-description: Suggest an idea, feature, or enhancement
-title: "[FEATURE]:"
-
+name: Feature request
+description: Suggest a browser TUI improvement
+title: "[Feature]: "
 body:
-  - type: checkboxes
-    id: verified
+  - type: textarea
+    id: problem
     attributes:
-      label: Feature hasn't been suggested before.
-      options:
-        - label: I have verified this feature I'm about to request hasn't been suggested before.
-          required: true
+      label: Problem
+      description: Describe the browser workflow or limitation this would improve.
+    validations:
+      required: true
 
   - type: textarea
+    id: proposal
     attributes:
-      label: Describe the enhancement you want to request
-      description: What do you want to change or add? What are the benefits of implementing this? Try to be detailed so we can understand your request better :)
+      label: Proposed behavior
+      description: Describe the desired behavior and any alternatives considered.
     validations:
       required: true
