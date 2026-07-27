@@ -28,10 +28,14 @@ test("exercises the live OpenAI browser transport", async ({ page }) => {
   await page.getByText("GPT-4.1 mini", { exact: true }).last().click()
 
   const prompt = page.getByPlaceholder(/Ask anything/)
-  await prompt.fill(valid ? "Reply with exactly CORS_OK and do not call tools." : "CORS canary")
+  await prompt.fill(
+    valid
+      ? "Reply only with the four digits formed by seven, three, one, and nine, in that order. Do not call tools."
+      : "CORS canary",
+  )
   await prompt.press("Enter")
   if (valid) {
-    await expect(page.locator("#opencode")).toContainText("CORS_OK", { timeout: 30_000 })
+    await expect(page.getByText("7319", { exact: true })).toBeVisible({ timeout: 30_000 })
     return
   }
   await expect(page.locator("#opencode")).toContainText(
