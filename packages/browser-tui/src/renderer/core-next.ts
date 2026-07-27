@@ -2022,6 +2022,7 @@ export class TextareaRenderable extends Renderable {
   }
 
   handlePaste(event: PasteEvent) {
+    event.preventDefault()
     this.insertText(decodePasteBytes(event.bytes))
   }
 

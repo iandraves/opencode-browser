@@ -225,6 +225,25 @@ test("preserves browser paste and hides unsupported native actions", async ({ pa
   await expect(page.getByText("/undo", { exact: true })).toHaveCount(0)
 })
 
+test("inserts a credential paste once and suppresses the browser default", async ({ page }) => {
+  await page.goto("./")
+  await page.getByText("OpenAI", { exact: true }).click()
+  const apiKey = page.getByPlaceholder("API key", { exact: true })
+  await expect(apiKey).toBeVisible()
+
+  const defaultPrevented = await apiKey.evaluate((element) => {
+    const data = new DataTransfer()
+    data.setData("text/plain", "sk-test-single")
+    const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true })
+    Object.defineProperty(event, "clipboardData", { value: data })
+    element.dispatchEvent(event)
+    return event.defaultPrevented
+  })
+
+  expect(defaultPrevented).toBe(true)
+  await expect(apiKey).toHaveValue("sk-test-single")
+})
+
 test("keeps the native composition usable at a mobile viewport", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto("./")
