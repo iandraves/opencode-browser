@@ -3,6 +3,7 @@ import {
   browserAgents,
   browserTools,
   browserToolsForAgent,
+  BrowserToolError,
   executeBrowserTool,
   findBrowserAgent,
   globMatches,
@@ -14,12 +15,40 @@ function workspace(initial: WorkspaceFile[] = []) {
   let saves = 0
   return {
     workspaceFiles: () => files,
+    workspaceFilesBytes: () =>
+      files.map((file) => ({ path: file.path, data: new TextEncoder().encode(file.content), updated: file.updated })),
+    workspaceFileInfos: () =>
+      files.map((file) => ({
+        path: file.path,
+        updated: file.updated,
+        size: new TextEncoder().encode(file.content).byteLength,
+        binary: file.content.includes("\0"),
+      })),
+    workspaceFileInfo(filePath: string) {
+      const path = normalizeWorkspacePath(filePath)
+      const file = files.find((item) => item.path === path)
+      if (!file) return
+      return {
+        path: file.path,
+        updated: file.updated,
+        size: new TextEncoder().encode(file.content).byteLength,
+        binary: file.content.includes("\0"),
+      }
+    },
     workspaceFile(filePath: string) {
       const path = normalizeWorkspacePath(filePath)
-      return files.find((file) => file.path === path)
+      const file = files.find((item) => item.path === path)
+      if (file?.content.includes("\0")) throw new Error(`Binary workspace file cannot be read as text: ${path}`)
+      return file
+    },
+    readWorkspaceFileBytes(filePath: string) {
+      const path = normalizeWorkspacePath(filePath)
+      const file = files.find((item) => item.path === path)
+      return file ? new TextEncoder().encode(file.content) : undefined
     },
     writeWorkspaceFile(filePath: string, content: string) {
       const path = normalizeWorkspacePath(filePath)
+      if (content.includes("\0")) throw new Error(`Binary workspace file cannot be read as text: ${path}`)
       const file = { path, content, updated: Date.now() }
       files = [...files.filter((item) => item.path !== path), file]
       return file
@@ -29,6 +58,19 @@ function workspace(initial: WorkspaceFile[] = []) {
       const found = files.some((file) => file.path === path)
       files = files.filter((file) => file.path !== path)
       return found
+    },
+    async commitWorkspaceMutation<T>(mutation: () => T, signal?: AbortSignal) {
+      const before = structuredClone(files)
+      try {
+        if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError")
+        const result = mutation()
+        if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError")
+        saves += 1
+        return result
+      } catch (error) {
+        files = before
+        throw error
+      }
     },
     async save() {
       saves += 1
@@ -54,7 +96,7 @@ describe("browser agents", () => {
       browserToolsForAgent("plan")
         .map((tool) => tool.name)
         .toSorted(),
-    ).toEqual(["glob", "grep", "list", "read"])
+    ).toEqual(["execute", "glob", "grep", "list", "python", "read", "websearch"])
     expect(browserToolsForAgent("build")).toEqual(browserTools)
   })
 })
@@ -62,20 +104,82 @@ describe("browser agents", () => {
 describe("browser tools", () => {
   test("writes, edits, and reads workspace files", async () => {
     const store = workspace()
-    await executeBrowserTool(store, "build", "write", {
+    const wrote = await executeBrowserTool(store, "build", "write", {
       filePath: "src/value.ts",
       content: "export const value = 1\n",
     })
-    await executeBrowserTool(store, "build", "edit", {
+    const edited = await executeBrowserTool(store, "build", "edit", {
       filePath: "src/value.ts",
       oldString: "= 1",
       newString: "= 2",
     })
     const result = await executeBrowserTool(store, "build", "read", { filePath: "/workspace/src/value.ts" })
+    expect(wrote.metadata).toEqual({ diagnostics: {} })
+    expect(edited.metadata.diagnostics).toEqual({})
+    expect(store.workspaceFile("src/value.ts")?.content).toBe("export const value = 2\n")
     expect(result.output).toBe("1: export const value = 2\n2: ")
   })
 
-  test("globs and searches literal text", async () => {
+  test("describes readable writes and execute as orchestration", () => {
+    const write = browserTools.find((tool) => tool.name === "write")!
+    const execute = browserTools.find((tool) => tool.name === "execute")!
+    const properties = write.inputSchema.properties as Record<string, Record<string, unknown>>
+
+    expect(properties.content?.description).toContain("conventional human-readable line breaks and indentation")
+    expect(properties.content?.description).toContain("do not minify")
+    expect(execute.description).toContain("multi-step orchestration or transformation")
+    expect(execute.description).toContain("Prefer a direct leaf tool")
+  })
+
+  test("advertises bounded web search and rejects malformed calls before network access", async () => {
+    const websearch = browserTools.find((tool) => tool.name === "websearch")!
+    expect(websearch.inputSchema).toMatchObject({
+      required: ["query"],
+      additionalProperties: false,
+      properties: { query: { maxLength: 500 }, numResults: { maximum: 10 } },
+    })
+    await expect(executeBrowserTool(workspace(), "plan", "websearch", { query: " " })).rejects.toThrow("non-empty")
+  })
+
+  test("advertises bounded isolated MicroPython", () => {
+    const python = browserTools.find((tool) => tool.name === "python")!
+    expect(python.description).toContain("read-only snapshot")
+    expect(python.description).toContain("network access")
+    expect(python.inputSchema).toMatchObject({
+      required: ["code"],
+      additionalProperties: false,
+      properties: { code: { maxLength: 65_536 } },
+    })
+  })
+
+  test("persists supplied write content without formatting it", async () => {
+    const store = workspace()
+    const content = '<style>.card{color:red}</style><div class="card">value</div>'
+
+    await executeBrowserTool(store, "build", "write", { filePath: "index.html", content })
+
+    expect(store.workspaceFile("index.html")?.content).toBe(content)
+  })
+
+  test("rejects NUL content before a text write mutates storage", async () => {
+    const store = workspace()
+
+    await expect(
+      executeBrowserTool(store, "build", "write", { filePath: "asset.bin", content: "before\0after" }),
+    ).rejects.toThrow("cannot be read as text")
+    expect(store.workspaceFileInfo("asset.bin")).toBeUndefined()
+  })
+
+  test("rejects lone UTF-16 surrogates before a text write mutates storage", async () => {
+    const store = workspace()
+
+    await expect(
+      executeBrowserTool(store, "build", "write", { filePath: "invalid.txt", content: "before\ud800after" }),
+    ).rejects.toThrow("lone UTF-16 surrogate")
+    expect(store.workspaceFileInfo("invalid.txt")).toBeUndefined()
+  })
+
+  test("globs and searches with ripgrep WASI", async () => {
     const store = workspace([
       { path: "src/a.ts", content: "const needle = 1", updated: 1 },
       { path: "src/b.tsx", content: "const other = 2", updated: 1 },
@@ -83,10 +187,110 @@ describe("browser tools", () => {
     ])
     const glob = await executeBrowserTool(store, "build", "glob", { pattern: "src/*.ts" })
     const recursive = await executeBrowserTool(store, "build", "glob", { pattern: "**/*.md" })
-    const grep = await executeBrowserTool(store, "build", "grep", { pattern: "needle", include: "**/*.ts" })
+    const grep = await executeBrowserTool(
+      store,
+      "build",
+      "grep",
+      { pattern: "need(le|ful)", include: "**/*.ts" },
+      undefined,
+      undefined,
+      undefined,
+      async (options) => {
+        expect(options.module).toBe("ripgrep")
+        expect(options.args).toContain("need(le|ful)")
+        expect(options.args).toContain("**/*.ts")
+        expect(options.files?.map((file) => file.path)).toEqual([
+          "00000000/src/a.ts",
+          "00000001/src/b.tsx",
+          "00000002/README.md",
+        ])
+        return { exitCode: 0, stdout: "./00000000/src/a.ts\x1F1\x1Fconst needle = 1\n", stderr: "" }
+      },
+    )
     expect(glob.output).toBe("src/a.ts")
     expect(recursive.output).toBe("README.md")
     expect(grep.output).toBe("src/a.ts:1: const needle = 1")
+  })
+
+  test("lists and globs binary files while text operations reject or skip them", async () => {
+    const store = workspace([
+      { path: "asset.bin", content: "needle\0bytes", updated: 1 },
+      { path: "notes.txt", content: "needle", updated: 1 },
+    ])
+
+    expect((await executeBrowserTool(store, "build", "list", {})).output).toContain("asset.bin")
+    expect((await executeBrowserTool(store, "build", "glob", { pattern: "*.bin" })).output).toBe("asset.bin")
+    expect(
+      (
+        await executeBrowserTool(
+          store,
+          "build",
+          "grep",
+          { pattern: "needle" },
+          undefined,
+          undefined,
+          undefined,
+          async (options) => {
+            expect(options.files?.map((file) => file.path)).toEqual(["00000000/notes.txt"])
+            return { exitCode: 0, stdout: "./00000000/notes.txt\x1F1\x1Fneedle\n", stderr: "" }
+          },
+        )
+      ).output
+    ).toBe("notes.txt:1: needle")
+    await expect(executeBrowserTool(store, "build", "read", { filePath: "asset.bin" })).rejects.toThrow(
+      "cannot be read as text",
+    )
+    await expect(
+      executeBrowserTool(store, "build", "edit", {
+        filePath: "asset.bin",
+        oldString: "bytes",
+        newString: "data",
+      }),
+    ).rejects.toThrow("cannot be read as text")
+  })
+
+  test("maps filesystem-prefix conflicts through flat guest paths", async () => {
+    const store = workspace([
+      { path: "a", content: "needle one", updated: 1 },
+      { path: "a/b.txt", content: "needle two", updated: 1 },
+    ])
+    const result = await executeBrowserTool(
+      store,
+      "build",
+      "grep",
+      { pattern: "needle" },
+      undefined,
+      undefined,
+      undefined,
+      async (options) => {
+        expect(options.files?.map((file) => file.path)).toEqual(["00000000/a", "00000001/a/b.txt"])
+        return {
+          exitCode: 0,
+          stdout: "./00000000/a\x1F1\x1Fneedle one\n./00000001/a/b.txt\x1F1\x1Fneedle two\n",
+          stderr: "",
+        }
+      },
+    )
+    expect(result.output).toBe("a:1: needle one\na/b.txt:1: needle two")
+  })
+
+  test("marks character-bounded ripgrep output as truncated", async () => {
+    const result = await executeBrowserTool(
+      workspace([{ path: "large.txt", content: "needle", updated: 1 }]),
+      "build",
+      "grep",
+      { pattern: "needle" },
+      undefined,
+      undefined,
+      undefined,
+      async () => ({
+        exitCode: 0,
+        stdout: `${Array.from({ length: 1500 }, (_, index) => `./00000000/large.txt\x1F${index + 1}\x1F${"x".repeat(100)}`).join("\n")}\n`,
+        stderr: "",
+      }),
+    )
+    expect(result.output).toContain("... output truncated ...")
+    expect(result.metadata).toMatchObject({ matches: 1500, truncated: true })
   })
 
   test("matches globstars without regex backtracking", () => {
@@ -152,5 +356,184 @@ describe("browser tools", () => {
 
     expect(store.workspaceFile("value.txt")?.content).toBe("created")
     expect(store.saveCount()).toBe(1)
+  })
+
+  test("runs confined JavaScript with only the agent's permitted child tools", async () => {
+    const metadata: Record<string, unknown>[] = []
+    const result = await executeBrowserTool(workspace(), "plan", "execute", { code: "return 42" }, {
+      signal: new AbortController().signal,
+      tools: browserToolsForAgent("plan"),
+      async executeJavaScript(options) {
+        expect(options.code).toBe("return 42")
+        expect(options.tools.map((tool) => tool.name).toSorted()).toEqual(["glob", "grep", "list", "read"])
+        expect(options.tools.some((tool) => ["execute", "python", "write"].includes(tool.name))).toBe(false)
+        expect(options.tools.some((tool) => tool.name === "websearch")).toBe(false)
+        options.onToolCalls([{ tool: "read", status: "completed", input: { filePath: "value.txt" } }])
+        return {
+          ok: true,
+          output: "42",
+          truncated: false,
+          toolCalls: [{ tool: "read", status: "completed", input: { filePath: "value.txt" } }],
+        }
+      },
+      async runTool() {
+        throw new Error("not called")
+      },
+      updateMetadata(value) {
+        metadata.push(value)
+      },
+    })
+
+    expect(result).toEqual({
+      output: "42",
+      title: "execute",
+      metadata: { toolCalls: [{ tool: "read", status: "completed", input: { filePath: "value.txt" } }] },
+    })
+    expect(metadata).toEqual([
+      { toolCalls: [] },
+      { toolCalls: [{ tool: "read", status: "completed", input: { filePath: "value.txt" } }] },
+    ])
+  })
+
+  test("runs Python over a defensive byte-exact workspace snapshot without persistence", async () => {
+    const store = workspace([
+      { path: "notes.txt", content: "snowman: \u2603\n", updated: 1 },
+      { path: "asset.bin", content: "before\0after", updated: 2 },
+    ])
+    const controller = new AbortController()
+    const result = await executeBrowserTool(store, "plan", "python", { code: "print(open('notes.txt').read())" }, {
+      signal: controller.signal,
+      tools: browserToolsForAgent("plan"),
+      async executeJavaScript() {
+        throw new Error("not called")
+      },
+      async executePython(options) {
+        expect(options.code).toBe("print(open('notes.txt').read())")
+        expect(options.signal).toBe(controller.signal)
+        expect(options.files?.map((file) => file.path)).toEqual(["notes.txt", "asset.bin"])
+        expect(new TextDecoder().decode(options.files?.[0]?.data)).toBe("snowman: \u2603\n")
+        expect([...options.files![1]!.data]).toEqual([...new TextEncoder().encode("before\0after")])
+        options.files![0]!.data[0] = 0
+        return { ok: true, stdout: "snowman: \u2603\n", stderr: "", truncated: false }
+      },
+      async runTool() {
+        throw new Error("not called")
+      },
+      updateMetadata() {},
+    })
+
+    expect(result).toEqual({
+      output: "snowman: \u2603\n",
+      title: "python",
+      metadata: { runtime: "micropython", version: "1.28.0", files: 2, bytes: 25 },
+    })
+    expect(store.workspaceFile("notes.txt")?.content).toBe("snowman: \u2603\n")
+    expect(store.saveCount()).toBe(0)
+  })
+
+  test("preserves bounded Python failures without accepting extra input fields", async () => {
+    const context = {
+      signal: new AbortController().signal,
+      tools: browserTools,
+      async executeJavaScript() {
+        throw new Error("not called")
+      },
+      async executePython() {
+        return {
+          ok: false as const,
+          error: "Traceback: ValueError",
+          stdout: "before\n",
+          stderr: "Traceback: ValueError\n",
+          truncated: false,
+        }
+      },
+      async runTool() {
+        throw new Error("not called")
+      },
+      updateMetadata() {},
+    }
+    const execution = executeBrowserTool(workspace(), "build", "python", { code: "raise ValueError()" }, context)
+
+    await expect(execution).rejects.toBeInstanceOf(BrowserToolError)
+    await expect(execution).rejects.toMatchObject({
+      message: "stdout:\nbefore\n\nTraceback: ValueError",
+      metadata: { runtime: "micropython", version: "1.28.0", files: 0, bytes: 0, error: true },
+    })
+    await expect(
+      executeBrowserTool(workspace(), "build", "python", { code: "print(1)", extra: true }, context),
+    ).rejects.toThrow("unexpected fields")
+  })
+
+  test("awaits durable child metadata transitions before execution advances", async () => {
+    const persisted: Record<string, unknown>[] = []
+    const calls = {
+      running: [{ tool: "write", status: "running" as const, input: { filePath: "value.txt" } }],
+      completed: [{ tool: "write", status: "completed" as const, input: { filePath: "value.txt" } }],
+    }
+
+    await executeBrowserTool(
+      workspace(),
+      "build",
+      "execute",
+      { code: "write then return" },
+      {
+        signal: new AbortController().signal,
+        tools: browserTools,
+        async executeJavaScript(options) {
+          expect(persisted).toEqual([{ toolCalls: [] }])
+          await options.onToolCalls(calls.running)
+          expect(persisted).toEqual([{ toolCalls: [] }, { toolCalls: calls.running }])
+          await options.runTool("write", { filePath: "value.txt", content: "value" }, options.signal)
+          await options.onToolCalls(calls.completed)
+          expect(persisted).toEqual([{ toolCalls: [] }, { toolCalls: calls.running }, { toolCalls: calls.completed }])
+          return { ok: true, output: "complete", truncated: false, toolCalls: calls.completed }
+        },
+        async runTool() {
+          expect(persisted.at(-1)).toEqual({ toolCalls: calls.running })
+          return { output: "written", title: "value.txt", metadata: {} }
+        },
+        async updateMetadata(metadata) {
+          await Promise.resolve()
+          persisted.push(structuredClone(metadata))
+        },
+      },
+    )
+  })
+
+  test("preserves confined execution diagnostics and child call state", async () => {
+    const calls = [{ tool: "read", status: "error" as const, input: { filePath: "missing.txt" } }]
+    const execution = executeBrowserTool(workspace(), "build", "execute", { code: "bad()" }, {
+      signal: new AbortController().signal,
+      tools: browserTools,
+      async executeJavaScript() {
+        return { ok: false, error: "Unknown identifier 'bad'", truncated: false, toolCalls: calls }
+      },
+      async runTool() {
+        throw new Error("not called")
+      },
+      updateMetadata() {},
+    })
+
+    await expect(execution).rejects.toBeInstanceOf(BrowserToolError)
+    await expect(execution).rejects.toMatchObject({
+      message: "Unknown identifier 'bad'",
+      metadata: { error: true, toolCalls: calls },
+    })
+  })
+
+  test("does not restore tools disabled for an individual execution", async () => {
+    const available = browserTools.filter((tool) => ["read", "execute"].includes(tool.name))
+    await executeBrowserTool(workspace(), "build", "execute", { code: "return null" }, {
+      signal: new AbortController().signal,
+      tools: available,
+      async executeJavaScript(options) {
+        expect(options.tools.map((tool) => tool.name)).toEqual(["read"])
+        return { ok: true, output: "null", truncated: false, toolCalls: [] }
+      },
+      async runTool() {
+        throw new Error("not called")
+      },
+      updateMetadata() {},
+    })
   })
 })

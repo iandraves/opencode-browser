@@ -10,6 +10,79 @@ import { catalogSnapshot, type SnapshotModel, type SnapshotProviderID } from "./
 
 const modalities = ["text", "audio", "image", "video", "pdf"] as const
 type Modality = (typeof modalities)[number]
+type ReasoningOption =
+  | { type: "effort"; values: string[] }
+  | { type: "toggle" }
+  | { type: "budget_tokens"; min?: number; max?: number }
+
+type TrustedVariant = { id: string; body: Record<string, unknown> }
+
+const effortOptions = (...values: string[]): ReasoningOption[] => [{ type: "effort", values }]
+const budgetOptions = (min?: number, max?: number): ReasoningOption => ({
+  type: "budget_tokens",
+  ...(min === undefined ? {} : { min }),
+  ...(max === undefined ? {} : { max }),
+})
+
+const snapshotReasoningOptions: Record<SnapshotProviderID, Record<string, ReasoningOption[]>> = {
+  openai: {
+    "gpt-5.2-pro": effortOptions("medium", "high", "xhigh"),
+    "gpt-5.5-pro": effortOptions("medium", "high", "xhigh"),
+    "gpt-5.3-codex-spark": effortOptions("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.4-pro": effortOptions("medium", "high", "xhigh"),
+    "gpt-5.6-sol": effortOptions("none", "low", "medium", "high", "xhigh", "max"),
+    "gpt-5.2-chat-latest": effortOptions("medium"),
+    "gpt-5.5": effortOptions("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.4": effortOptions("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.4-nano": effortOptions("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.4-mini": effortOptions("none", "low", "medium", "high", "xhigh"),
+    "o3-pro": effortOptions("low", "medium", "high"),
+    "gpt-5.2": effortOptions("none", "low", "medium", "high", "xhigh"),
+    o3: effortOptions("low", "medium", "high"),
+    "gpt-5.6-luna": effortOptions("none", "low", "medium", "high", "xhigh", "max"),
+    "gpt-5-pro": effortOptions("high"),
+    "gpt-5.3-codex": effortOptions("none", "low", "medium", "high", "xhigh"),
+    "gpt-5.6": effortOptions("none", "low", "medium", "high", "xhigh", "max"),
+    "gpt-5.6-terra": effortOptions("none", "low", "medium", "high", "xhigh", "max"),
+    "gpt-5": effortOptions("minimal", "low", "medium", "high"),
+    "gpt-5-mini": effortOptions("minimal", "low", "medium", "high"),
+    "gpt-5-nano": effortOptions("minimal", "low", "medium", "high"),
+    "gpt-5.1": effortOptions("none", "low", "medium", "high"),
+  },
+  anthropic: {
+    "claude-sonnet-4-6": [...effortOptions("low", "medium", "high", "max"), budgetOptions(1024)],
+    "claude-opus-4-6": [...effortOptions("low", "medium", "high", "max"), budgetOptions(1024)],
+    "claude-haiku-4-5": [budgetOptions(1024)],
+    "claude-sonnet-4-5": [budgetOptions(1024)],
+    "claude-sonnet-4-5-20250929": [budgetOptions(1024)],
+    "claude-fable-5": effortOptions("low", "medium", "high", "xhigh", "max"),
+    "claude-opus-4-8": effortOptions("low", "medium", "high", "xhigh", "max"),
+    "claude-opus-4-7": effortOptions("low", "medium", "high", "xhigh", "max"),
+    "claude-opus-5": effortOptions("low", "medium", "high", "xhigh", "max"),
+    "claude-opus-4-5-20251101": [
+      ...effortOptions("low", "medium", "high"),
+      budgetOptions(1024),
+    ],
+    "claude-opus-4-5": [...effortOptions("low", "medium", "high"), budgetOptions(1024)],
+    "claude-sonnet-5": [{ type: "toggle" }, ...effortOptions("low", "medium", "high", "xhigh", "max")],
+    "claude-haiku-4-5-20251001": [budgetOptions(1024)],
+  },
+  google: {
+    "gemini-flash-latest": effortOptions("minimal", "low", "medium", "high"),
+    "gemini-2.5-flash": [{ type: "toggle" }, budgetOptions(0, 24_576)],
+    "gemini-3.5-flash": effortOptions("minimal", "low", "medium", "high"),
+    "gemini-3.5-flash-lite": effortOptions("minimal", "low", "medium", "high"),
+    "gemini-3-flash-preview": effortOptions("minimal", "low", "medium", "high"),
+    "gemma-4-26b-a4b-it": [{ type: "toggle" }],
+    "gemini-3.1-pro-preview": effortOptions("low", "medium", "high"),
+    "gemini-3.6-flash": effortOptions("minimal", "low", "medium", "high"),
+    "gemini-2.5-pro": [budgetOptions(128, 32_768)],
+    "gemini-3.1-flash-lite": effortOptions("minimal", "low", "medium", "high"),
+    "gemma-4-31b-it": [{ type: "toggle" }],
+    "gemini-2.5-flash-lite": [{ type: "toggle" }, budgetOptions(512, 24_576)],
+    "gemini-flash-lite-latest": effortOptions("minimal", "low", "medium", "high"),
+  },
+}
 
 export const browserProviderIDs = ["openai", "anthropic", "google", "openai-compatible"] as const
 export type BrowserProviderID = (typeof browserProviderIDs)[number]
@@ -40,6 +113,7 @@ export type BrowserCatalogModel = {
   limit: { context: number; input?: number; output: number }
   status: "alpha" | "beta" | "deprecated" | "active"
   interleaved: boolean | { field: "reasoning" | "reasoning_content" | "reasoning_details" }
+  reasoningOptions?: ReasoningOption[]
 }
 
 type ProviderDefinition = {
@@ -91,7 +165,7 @@ export class BrowserCatalog {
   private data = new Map<SnapshotProviderID, Map<string, BrowserCatalogModel>>(
     standardProviderIDs.map((providerID) => [
       providerID,
-      new Map(catalogSnapshot[providerID].map((value) => [value[0], fromSnapshot(value)])),
+      new Map(catalogSnapshot[providerID].map((value) => [value[0], fromSnapshot(providerID, value)])),
     ]),
   )
 
@@ -103,6 +177,12 @@ export class BrowserCatalog {
   model(providerID: BrowserProviderID, modelID: string) {
     if (providerID === "openai-compatible") return
     return this.data.get(providerID)?.get(modelID)
+  }
+
+  variant(providerID: BrowserProviderID, modelID: string, variantID: string) {
+    const model = this.model(providerID, modelID)
+    if (!model) return
+    return trustedVariants(providerID, model).find((variant) => variant.id === variantID)?.body
   }
 
   defaultModel(providerID: BrowserProviderID, preferred?: string) {
@@ -229,7 +309,7 @@ export function isBrowserProviderID(value: string): value is BrowserProviderID {
   return browserProviderIDs.includes(value as BrowserProviderID)
 }
 
-function fromSnapshot(value: SnapshotModel): BrowserCatalogModel {
+function fromSnapshot(providerID: SnapshotProviderID, value: SnapshotModel): BrowserCatalogModel {
   const cost = value[10]
   return {
     id: value[0],
@@ -268,11 +348,13 @@ function fromSnapshot(value: SnapshotModel): BrowserCatalogModel {
       : undefined,
     status: value[11],
     interleaved: value[12],
+    reasoningOptions: snapshotReasoningOptions[providerID][value[0]],
   }
 }
 
 function legacyModel(providerID: BrowserProviderID, model: BrowserCatalogModel, endpoint?: string): Model {
   const definition = definitions[providerID]
+  const variants = trustedVariants(providerID, model)
   return {
     id: model.id,
     providerID,
@@ -311,13 +393,14 @@ function legacyModel(providerID: BrowserProviderID, model: BrowserCatalogModel, 
     options: {},
     headers: {},
     release_date: model.releaseDate,
-    variants: {},
+    variants: Object.fromEntries(variants.map((variant) => [variant.id, variant.body])),
   }
 }
 
 function currentModel(providerID: BrowserProviderID, model: BrowserCatalogModel, endpoint?: string): ModelV2Info {
   const definition = definitions[providerID]
   const cost = model.cost
+  const variants = trustedVariants(providerID, model)
   return {
     id: model.id,
     providerID,
@@ -331,7 +414,7 @@ function currentModel(providerID: BrowserProviderID, model: BrowserCatalogModel,
     },
     capabilities: { tools: model.tools, input: model.input, output: model.output },
     request: { headers: {}, body: {} },
-    variants: [],
+    variants: variants.map((variant) => ({ id: variant.id, headers: {}, body: variant.body })),
     time: { released: Date.parse(model.releaseDate) || 0 },
     cost: [
       {
@@ -362,6 +445,103 @@ function currentModel(providerID: BrowserProviderID, model: BrowserCatalogModel,
   }
 }
 
+function trustedVariants(providerID: BrowserProviderID, model: BrowserCatalogModel): TrustedVariant[] {
+  if (!model.reasoning || providerID === "openai-compatible") return []
+  const options = model.reasoningOptions
+  if (!options?.length) return []
+  const configured = options.find((option) => option.type === "effort")
+
+  if (providerID === "openai") {
+    const allowed = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    const efforts = configured?.values.filter((effort) => allowed.has(effort))
+    return (efforts ?? []).map((effort) => ({
+      id: effort,
+      body: { reasoning: { effort, summary: "auto" } },
+    }))
+  }
+
+  if (providerID === "anthropic") {
+    if (configured?.values.length) {
+      const allowed = new Set(["low", "medium", "high", "xhigh", "max"])
+      const efforts = configured?.values.filter((effort) => allowed.has(effort))
+      if (anthropicOpus45(model.id)) {
+        const budget = Math.max(1024, Math.min(16_000, Math.floor(Math.min(model.limit.output, 128_000) / 2)))
+        return (efforts ?? []).map((effort) => ({
+          id: effort,
+          body: { thinking: { type: "enabled", budget_tokens: budget }, output_config: { effort } },
+        }))
+      }
+      if (anthropicAdaptive(model.id))
+        return (efforts ?? []).map((effort) => ({
+          id: effort,
+          body: {
+            thinking: {
+              type: "adaptive",
+              ...(anthropicOmitsThinking(model.id) ? { display: "summarized" } : {}),
+            },
+            output_config: { effort },
+          },
+        }))
+      return []
+    }
+    const budget = options.find((option) => option.type === "budget_tokens")
+    return reasoningBudgets(model, budget).map((variant) => ({
+      id: variant.id,
+      body: { thinking: { type: "enabled", budget_tokens: variant.budget } },
+    }))
+  }
+
+  if (configured?.values.length) {
+    const allowed = new Set(["minimal", "low", "medium", "high"])
+    return configured.values
+      .filter((effort) => allowed.has(effort))
+      .map((effort) => ({
+        id: effort,
+        body: {
+          generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: effort.toUpperCase() } },
+        },
+      }))
+  }
+  const budget = options.find((option) => option.type === "budget_tokens")
+  return reasoningBudgets(model, budget).map((variant) => ({
+    id: variant.id,
+    body: {
+      generationConfig: { thinkingConfig: { includeThoughts: true, thinkingBudget: variant.budget } },
+    },
+  }))
+}
+
+function reasoningBudgets(model: BrowserCatalogModel, option: ReasoningOption | undefined) {
+  if (option?.type !== "budget_tokens") return []
+  const maximum = Math.min(option.max ?? 16_000, Math.floor(Math.min(model.limit.output, 128_000) / 2))
+  const minimum = Math.max(0, option.min ?? 0)
+  if (maximum < minimum) return []
+  return [
+    { id: "high", budget: Math.min(maximum, Math.max(minimum, Math.floor(maximum / 2))) },
+    { id: "max", budget: maximum },
+  ]
+}
+
+function anthropicAdaptive(modelID: string) {
+  return anthropicVersionAtLeast(modelID, 6)
+}
+
+function anthropicOmitsThinking(modelID: string) {
+  return anthropicVersionAtLeast(modelID, 7)
+}
+
+function anthropicVersionAtLeast(modelID: string, minimumMinor: number) {
+  const version = /claude-(?:[a-z]+-)?(\d+)(?:[.-](\d{1,2}))?(?:[.@-]|$)/i.exec(modelID)
+  if (!version) return false
+  const major = Number(version[1])
+  const minor = Number(version[2] ?? 0)
+  return major > 4 || (major === 4 && minor >= minimumMinor)
+}
+
+function anthropicOpus45(modelID: string) {
+  return /claude-opus-4[.-]5(?:[.@-]|$)/i.test(modelID)
+}
+
 function customBrowserModel(modelID: string): BrowserCatalogModel {
   return {
     id: modelID,
@@ -385,6 +565,8 @@ function remoteModel(modelID: string, value: unknown): BrowserCatalogModel | und
   if (!shortString(input.name) || !date(input.release_date)) return
   if (typeof input.attachment !== "boolean") return
   if (typeof input.reasoning !== "boolean") return
+  const reasoningOptions = remoteReasoningOptions(input.reasoning_options)
+  if (input.reasoning_options !== undefined && reasoningOptions === undefined) return
   if (typeof input.temperature !== "boolean") return
   if (typeof input.tool_call !== "boolean") return
   const modelModalities = record(input.modalities)
@@ -417,7 +599,40 @@ function remoteModel(modelID: string, value: unknown): BrowserCatalogModel | und
     limit: { context: limit.context, input: limit.input as number | undefined, output: limit.output },
     status: status as BrowserCatalogModel["status"],
     interleaved: interleaved ?? false,
+    reasoningOptions,
   }
+}
+
+function remoteReasoningOptions(value: unknown): ReasoningOption[] | undefined {
+  if (value === undefined) return
+  if (!Array.isArray(value) || value.length > 8) return
+  const efforts = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+  const parsed = value.flatMap<ReasoningOption>((value) => {
+    const input = record(value)
+    if (input?.type === "toggle") return [{ type: "toggle" }]
+    if (input?.type === "effort") {
+      if (!Array.isArray(input.values) || input.values.length > 16) return []
+      const values = input.values.map((value) => (value === null ? "none" : value))
+      if (!values.every((value): value is string => typeof value === "string" && efforts.has(value))) return []
+      return [{ type: "effort", values: [...new Set(values)] }]
+    }
+    if (input?.type === "budget_tokens") {
+      if (input.min !== undefined && !reasoningBudget(input.min)) return []
+      if (input.max !== undefined && !reasoningBudget(input.max)) return []
+      if (typeof input.min === "number" && typeof input.max === "number" && input.min > input.max) return []
+      return [
+        {
+          type: "budget_tokens",
+          min: input.min as number | undefined,
+          max: input.max as number | undefined,
+        },
+      ]
+    }
+    return []
+  })
+  if (parsed.length !== value.length) return
+  if (new Set(parsed.map((option) => option.type)).size !== parsed.length) return
+  return parsed
 }
 
 function remoteCost(value: unknown): Cost | undefined {
@@ -522,6 +737,10 @@ function date(value: unknown): value is string {
 
 function positiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 100_000_000
+}
+
+function reasoningBudget(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 100_000_000
 }
 
 function money(value: unknown): value is number {

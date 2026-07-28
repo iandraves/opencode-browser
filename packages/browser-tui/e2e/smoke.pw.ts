@@ -6,6 +6,7 @@ const stubCatalogRefresh = (page: Page) =>
   )
 
 const providerOrigin = `http://127.0.0.1:${process.env.PLAYWRIGHT_PROVIDER_PORT ?? 4174}`
+const applicationOrigin = `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT ?? 4173}`
 const providerRequests = (run: string) =>
   fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
     (response) =>
@@ -122,7 +123,7 @@ test("connects a provider and streams a session through the worker", async ({ pa
       expect.objectContaining({ role: "tool", tool_call_id: "call_write" }),
     ]),
   )
-  expect(firstRequests[0]).toMatchObject({ origin: "http://127.0.0.1:4173", referer: null })
+  expect(firstRequests[0]).toMatchObject({ origin: applicationOrigin, referer: null })
 
   const nextPrompt = page.getByRole("textbox")
   await nextPrompt.fill("@hello")
@@ -267,7 +268,12 @@ test("connects a provider and streams a session through the worker", async ({ pa
         request.onsuccess = () => resolve(request.result as T)
         request.onerror = () => reject(request.error)
       })
-    const state = await read<{ credentials: { data: number[] }[]; files: { path: string }[] }>("state")
+    const state = await read<{
+      version: number
+      blobStore: string
+      credentials: { data: number[] }[]
+      files: { path: string }[]
+    }>("state")
     const key = await read<CryptoKey | undefined>("vault-key")
     database.close()
     return {
@@ -276,20 +282,32 @@ test("connects a provider and streams a session through the worker", async ({ pa
       encryptedBytes: state.credentials[0]?.data.length ?? 0,
       keyExtractable: key?.extractable,
       keyType: key?.type,
+      version: state.version,
+      blobStore: state.blobStore,
+      containsWorkspaceContent: JSON.stringify(state.files).includes("hello from tool"),
       files: state.files.map((file) => file.path),
     }
   })
   expect(vault).toMatchObject(
     browserName === "webkit"
-      ? { credentialCount: 0, containsPlaintext: false, files: ["hello.txt"] }
+      ? {
+          credentialCount: 0,
+          containsPlaintext: false,
+          containsWorkspaceContent: false,
+          version: 3,
+          files: ["hello.txt"],
+        }
       : {
           credentialCount: 1,
           containsPlaintext: false,
+          containsWorkspaceContent: false,
           keyExtractable: false,
           keyType: "secret",
+          version: 3,
           files: ["hello.txt"],
         },
   )
+  expect(["opfs", "indexeddb"]).toContain(vault.blobStore)
   if (browserName !== "webkit") expect(vault.encryptedBytes).toBeGreaterThan(0)
 
   await page.reload()

@@ -1,12 +1,12 @@
 import type { TuiCommand, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import { runtimeFetch } from "./runtime"
-import { assertWorkspaceBundleSize, createWorkspaceBundle, readTextFiles } from "./workspace-import"
+import { assertWorkspaceBundleSize, createWorkspaceBundle, readWorkspaceFiles } from "./workspace-import"
 
 export function browserWorkspaceCommands(api: TuiPluginApi): TuiCommand[] {
   return [
     {
       title: "Import folder into browser workspace",
-      description: "Replace /workspace with UTF-8 files from a local folder",
+      description: "Replace /workspace with files from a local folder",
       category: "Browser",
       value: "browser.workspace.import-folder",
       slash: { name: "workspace-import" },
@@ -14,18 +14,18 @@ export function browserWorkspaceCommands(api: TuiPluginApi): TuiCommand[] {
         dialog?.clear()
         const selected = await selectFiles({ directory: true })
         if (!selected) return
-        const imported = await readTextFiles(selected)
+        const imported = await readWorkspaceFiles(selected)
         if (!imported.files.length) {
           api.ui.toast({
             variant: "warning",
-            message: "No UTF-8 text files were imported; the workspace was not changed",
+            message: "No files were imported; the workspace was not changed",
           })
           return
         }
         await replaceWorkspace(imported.files)
         api.ui.toast({
           variant: "success",
-          message: `Imported ${imported.files.length} files${imported.skipped ? `; skipped ${imported.skipped} non-text or oversized files` : ""}`,
+          message: `Imported ${imported.files.length} files${imported.skipped ? `; skipped ${imported.skipped} oversized files` : ""}`,
         })
       },
     },
@@ -69,7 +69,7 @@ export function browserWorkspaceCommands(api: TuiPluginApi): TuiCommand[] {
   ]
 }
 
-async function replaceWorkspace(files: { path: string; content: string }[]) {
+async function replaceWorkspace(files: { path: string; data: Uint8Array }[]) {
   await replaceWorkspaceBundle(createWorkspaceBundle(files))
 }
 

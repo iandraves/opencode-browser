@@ -32,3 +32,6 @@ UPCOMING_CHANGELOG.md
 logs/
 *.bun-build
 tsconfig.tsbuildinfo
+
+# Deterministically generated from the tracked WASI smoke WAT fixture.
+/packages/browser-tui/src/runtime/fixtures/wasi-smoke.wasm

@@ -1765,6 +1765,9 @@ function ToolPart(props: { last: boolean; part: ToolPart; message: AssistantMess
         <Match when={display() === "execute"}>
           <Execute {...toolprops} />
         </Match>
+        <Match when={display() === "python"}>
+          <Execute {...toolprops} />
+        </Match>
         <Match when={display() === "apply_patch"}>
           <ApplyPatch {...toolprops} />
         </Match>
@@ -2342,18 +2345,37 @@ function executeCalls(value: unknown): ExecuteCall[] {
   })
 }
 
-// The `execute` tool streams child tool calls through metadata, not a child session like Task.
+export function executeOutputPreview(input: {
+  output?: string
+  completed: boolean
+  childCalls: number
+  error: boolean
+  width: number
+}) {
+  const output = stripAnsi(input.output?.trim() ?? "")
+  if (!output) return
+  if (!input.error && (!input.completed || input.childCalls > 0)) return
+  return collapseToolOutput(output, 4, 4 * Math.max(20, input.width - 6)).output
+}
+
+// Browser runtimes use this compact display for bounded code execution instead of rendering source input.
 function Execute(props: ToolProps) {
   const ctx = use()
   const { theme } = useTheme()
   const isLoading = createMemo(() => props.part.state.status === "pending" || props.part.state.status === "running")
   const calls = createMemo(() => executeCalls(props.metadata.toolCalls))
-  const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const hasRuntimeError = createMemo(() => props.metadata.error === true)
-  const outputPreview = createMemo(() => collapseToolOutput(output(), 4, 4 * Math.max(20, ctx.width - 6)).output)
-  const showOutput = createMemo(() => output() && hasRuntimeError())
+  const outputPreview = createMemo(() =>
+    executeOutputPreview({
+      output: props.output,
+      completed: props.part.state.status === "completed",
+      childCalls: calls().length,
+      error: hasRuntimeError(),
+      width: ctx.width,
+    }),
+  )
   const content = createMemo(() => {
-    const lines = ["execute"]
+    const lines = [props.tool]
     for (const call of calls()) {
       const args = input(call.input ?? {})
       lines.push(`↳ ${call.tool}${args ? ` ${args}` : ""}${call.status === "error" ? " (failed)" : ""}`)
@@ -2367,23 +2389,25 @@ function Execute(props: ToolProps) {
         icon={hasRuntimeError() ? "✗" : props.part.state.status === "completed" ? "✓" : "│"}
         color={hasRuntimeError() ? theme.error : undefined}
         spinner={isLoading()}
-        pending="execute"
+        pending={props.tool}
         complete={true}
         part={props.part}
       >
         {content()}
       </InlineTool>
-      <Show when={showOutput()}>
-        <box paddingLeft={3}>
-          <For each={outputPreview().split("\n")}>
-            {(line, index) => (
-              <text paddingLeft={3} fg={theme.error}>
-                {index() === 0 ? "↳ " : "  "}
-                {line}
-              </text>
-            )}
-          </For>
-        </box>
+      <Show when={outputPreview()}>
+        {(preview) => (
+          <box paddingLeft={3}>
+            <For each={preview().split("\n")}>
+              {(line, index) => (
+                <text paddingLeft={3} fg={hasRuntimeError() ? theme.error : theme.text}>
+                  {index() === 0 ? "↳ " : "  "}
+                  {line}
+                </text>
+              )}
+            </For>
+          </box>
+        )}
       </Show>
     </>
   )
@@ -2645,6 +2669,7 @@ const toolDisplays = new Set([
   "question",
   "skill",
   "execute",
+  "python",
 ])
 
 export function toolDisplay(tool: string) {

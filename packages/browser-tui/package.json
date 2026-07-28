@@ -6,15 +6,28 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
+    "build:wasi-fixtures": "bun run script/build-wasi-fixtures.ts",
+    "build:wasi-ripgrep": "bash script/build-ripgrep-wasi.sh",
+    "build:micropython": "bash script/build-micropython-wasm.sh && bun run script/build-micropython-notices.ts",
+    "audit:production": "bun run script/audit-production.ts",
+    "predev": "bun run build:wasi-fixtures",
     "dev": "vite",
+    "prebuild": "bun run build:wasi-fixtures",
     "build": "vite build",
     "preview": "vite preview",
+    "pretypecheck": "bun run build:wasi-fixtures",
     "typecheck": "tsgo --noEmit",
+    "pretest": "bun run build:wasi-fixtures",
     "test": "bun test --conditions=browser --only-failures",
+    "pretest:e2e": "bun run build:wasi-fixtures",
     "test:e2e": "playwright test",
+    "pretest:wasi": "bun run build:wasi-fixtures",
+    "test:wasi": "PLAYWRIGHT_WASI_SMOKE=1 playwright test e2e/wasi.pw.ts",
     "test:provider-server": "bun e2e/fixtures/provider-server.ts"
   },
   "dependencies": {
+    "@bjorn3/browser_wasi_shim": "0.4.2",
+    "@opencode-ai/codemode": "workspace:*",
     "@opencode-ai/plugin": "workspace:*",
     "@opencode-ai/sdk": "workspace:*",
     "@opencode-ai/tui": "workspace:*",
@@ -22,6 +35,7 @@
     "@opentui/keymap": "catalog:",
     "@opentui/solid": "catalog:",
     "diff": "9.0.0",
+    "effect": "catalog:",
     "marked": "17.0.1",
     "path-browserify": "1.0.1",
     "solid-js": "catalog:",
@@ -33,6 +47,7 @@
     "@types/bun": "catalog:",
     "@typescript/native-preview": "catalog:",
     "vite": "catalog:",
-    "vite-plugin-solid": "catalog:"
+    "vite-plugin-solid": "catalog:",
+    "wabt": "1.0.39"
   }
 }

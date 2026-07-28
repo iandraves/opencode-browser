@@ -6,9 +6,38 @@ export type WorkspaceFile = {
   updated: number
 }
 
+export type WorkspaceByteFile = {
+  path: string
+  data: Uint8Array
+  updated: number
+}
+
+export type WorkspaceFileInfo = {
+  path: string
+  updated: number
+  size: number
+  binary: boolean
+}
+
 export type WorkspaceEntry = {
   path: string
   type: "file" | "directory"
+}
+
+export class BinaryWorkspaceFileError extends Error {
+  readonly name = "BinaryWorkspaceFileError"
+
+  constructor(readonly path: string) {
+    super(`Binary workspace file cannot be read as text: ${path}`)
+  }
+}
+
+export class InvalidWorkspaceTextError extends Error {
+  readonly name = "InvalidWorkspaceTextError"
+
+  constructor(readonly path: string) {
+    super(`Workspace text contains a lone UTF-16 surrogate: ${path}`)
+  }
 }
 
 export function normalizeWorkspacePath(value: string) {
@@ -39,7 +68,46 @@ export function workspaceMime(filePath: string) {
   return "text/plain"
 }
 
-export function workspaceEntries(files: readonly WorkspaceFile[]) {
+export function decodeWorkspaceText(bytes: Uint8Array, filePath: string) {
+  if (bytes.includes(0)) throw new BinaryWorkspaceFileError(filePath)
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
+  } catch {
+    throw new BinaryWorkspaceFileError(filePath)
+  }
+}
+
+export function encodeWorkspaceUtf8(value: string, filePath: string) {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) throw new InvalidWorkspaceTextError(filePath)
+      index += 1
+      continue
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) throw new InvalidWorkspaceTextError(filePath)
+  }
+  return new TextEncoder().encode(value)
+}
+
+export function encodeWorkspaceText(value: string, filePath: string) {
+  const bytes = encodeWorkspaceUtf8(value, filePath)
+  decodeWorkspaceText(bytes, filePath)
+  return bytes
+}
+
+export function isBinaryWorkspaceBytes(bytes: Uint8Array) {
+  try {
+    decodeWorkspaceText(bytes, "")
+    return false
+  } catch (error) {
+    if (error instanceof BinaryWorkspaceFileError) return true
+    throw error
+  }
+}
+
+export function workspaceEntries(files: readonly { path: string }[]) {
   const directories = new Set<string>()
   files.forEach((file) => {
     const parts = file.path.split("/")
@@ -52,7 +120,7 @@ export function workspaceEntries(files: readonly WorkspaceFile[]) {
 }
 
 export function findWorkspaceEntries(
-  files: readonly WorkspaceFile[],
+  files: readonly { path: string }[],
   query: string,
   type?: WorkspaceEntry["type"],
   limit = 20,
@@ -69,7 +137,7 @@ export function findWorkspaceEntries(
     .slice(0, Math.max(1, limit))
 }
 
-export function listWorkspaceEntries(files: readonly WorkspaceFile[], directory = "") {
+export function listWorkspaceEntries(files: readonly { path: string }[], directory = "") {
   const path = normalizeWorkspacePath(directory)
   const prefix = path ? `${path}/` : ""
   return workspaceEntries(files).filter((entry) => {

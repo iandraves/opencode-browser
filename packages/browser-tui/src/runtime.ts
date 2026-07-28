@@ -88,9 +88,9 @@ export const events: EventSource = {
 }
 
 export const runtimeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+  const request = new Request(input, init)
   await ready
   if (terminalError) throw terminalError
-  const request = new Request(input, init)
   const id = `request-${++requestSequence}`
   const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer()
   const message: MainMessage = {

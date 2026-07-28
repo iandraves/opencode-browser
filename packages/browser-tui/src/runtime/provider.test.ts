@@ -178,23 +178,42 @@ describe("provider tool calls", () => {
   })
 
   test("parses Gemini structured function calls", async () => {
-    const result = await providerEvents("google", [
+    const result = await providerEvents(
+      "google",
+      [
+        {
+          candidates: [
+            {
+              finishReason: "STOP",
+              content: {
+                parts: [
+                  {
+                    functionCall: { name: "write", args: { filePath: "hello.txt", content: "hello" } },
+                    thoughtSignature: "signature",
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
       {
-        candidates: [
+        tools: [
           {
-            finishReason: "STOP",
-            content: {
-              parts: [
-                {
-                  functionCall: { name: "write", args: { filePath: "hello.txt", content: "hello" } },
-                  thoughtSignature: "signature",
-                },
-              ],
+            name: "bounded",
+            description: "Bounded input",
+            inputSchema: {
+              type: "object",
+              properties: {
+                query: { type: "string", minLength: 1, maxLength: 500 },
+                count: { type: "integer", minimum: 1, maximum: 10 },
+              },
+              additionalProperties: false,
             },
           },
         ],
       },
-    ])
+    )
 
     expect(result.events[0]).toEqual({
       type: "tool-call",
@@ -207,6 +226,88 @@ describe("provider tool calls", () => {
     })
     expect(result.events[1]).toEqual({ type: "finish", reason: "tool-calls" })
     expect(JSON.stringify(result.body.tools)).not.toContain("additionalProperties")
+    expect(result.body.tools).toEqual([
+      {
+        functionDeclarations: [
+          {
+            name: "bounded",
+            description: "Bounded input",
+            parameters: {
+              type: "object",
+              properties: {
+                query: { type: "string", minLength: 1, maxLength: 500 },
+                count: { type: "integer", minimum: 1, maximum: 10 },
+              },
+            },
+          },
+        ],
+      },
+    ])
+  })
+
+  test("does not execute tool calls from incomplete provider responses", async () => {
+    const openai = await providerEvents("openai", [
+      {
+        type: "response.output_item.added",
+        item: {
+          type: "function_call",
+          id: "item_1",
+          call_id: "call_1",
+          name: "write",
+          arguments: '{"filePath":"hello.txt"}',
+        },
+      },
+      { type: "response.incomplete", response: { incomplete_details: { reason: "max_output_tokens" } } },
+    ])
+    expect(openai.events).toEqual([{ type: "finish", reason: "length" }])
+
+    const anthropic = await providerEvents("anthropic", [
+      {
+        type: "content_block_start",
+        index: 0,
+        content_block: { type: "tool_use", id: "call_1", name: "write" },
+      },
+      {
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "input_json_delta", partial_json: '{"filePath":"hello.txt"}' },
+      },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "max_tokens" } },
+    ])
+    expect(anthropic.events).toEqual([{ type: "finish", reason: "length" }])
+
+    const google = await providerEvents("google", [
+      {
+        candidates: [
+          {
+            finishReason: "MAX_TOKENS",
+            content: { parts: [{ functionCall: { name: "write", args: { filePath: "hello.txt" } } }] },
+          },
+        ],
+      },
+    ])
+    expect(google.events).toEqual([{ type: "finish", reason: "length" }])
+
+    const compatible = await providerEvents("openai-compatible", [
+      {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_1",
+                  function: { name: "write", arguments: '{"filePath":"hello.txt"}' },
+                },
+              ],
+            },
+            finish_reason: "length",
+          },
+        ],
+      },
+    ])
+    expect(compatible.events).toEqual([{ type: "finish", reason: "length" }])
   })
 
   test("preserves OpenAI reasoning continuation metadata", async () => {
@@ -242,13 +343,19 @@ describe("provider tool calls", () => {
       },
     )
 
-    expect(result.events[0]).toEqual({
-      type: "reasoning",
-      reasoning: {
-        text: "Checked the workspace.",
+    expect(result.events.slice(0, 3)).toEqual([
+      {
+        type: "reasoning-start",
+        id: "reason_1",
         metadata: { openai: { itemID: "reason_1", encryptedContent: "encrypted" } },
       },
-    })
+      { type: "reasoning-delta", id: "reason_1", delta: "Checked the workspace." },
+      {
+        type: "reasoning-end",
+        id: "reason_1",
+        metadata: { openai: { itemID: "reason_1", encryptedContent: "encrypted" } },
+      },
+    ])
     expect((result.body.input as Record<string, unknown>[])[0]).toEqual({
       type: "reasoning",
       id: "reason_0",
@@ -256,6 +363,125 @@ describe("provider tool calls", () => {
       encrypted_content: "earlier-encrypted",
     })
     expect(result.body.include).toEqual(["reasoning.encrypted_content"])
+    expect(result.body.reasoning).toEqual({ summary: "auto" })
+  })
+
+  test("normalizes Anthropic, Gemini, and compatible reasoning deltas", async () => {
+    const anthropic = await providerEvents("anthropic", [
+      { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Check files." } },
+      { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "signed" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" } },
+    ])
+    expect(anthropic.events.slice(0, 3)).toEqual([
+      { type: "reasoning-start", id: "anthropic-reasoning-0" },
+      { type: "reasoning-delta", id: "anthropic-reasoning-0", delta: "Check files." },
+      {
+        type: "reasoning-end",
+        id: "anthropic-reasoning-0",
+        metadata: { anthropic: { signature: "signed" } },
+      },
+    ])
+
+    const google = await providerEvents("google", [
+      {
+        candidates: [
+          {
+            finishReason: "STOP",
+            content: { parts: [{ thought: true, text: "Check files.", thoughtSignature: "signed" }, { text: "Done." }] },
+          },
+        ],
+      },
+    ])
+    expect(google.events.slice(0, 4)).toEqual([
+      { type: "reasoning-start", id: "google-reasoning-0" },
+      { type: "reasoning-delta", id: "google-reasoning-0", delta: "Check files." },
+      {
+        type: "reasoning-end",
+        id: "google-reasoning-0",
+        metadata: { google: { thoughtSignature: "signed" } },
+      },
+      { type: "text", delta: "Done." },
+    ])
+
+    const compatible = await providerEvents("openai-compatible", [
+      { choices: [{ delta: { reasoning_content: "Check files." }, finish_reason: null }] },
+      { choices: [{ delta: { content: "Done." }, finish_reason: "stop" }] },
+      "[DONE]",
+    ])
+    expect(compatible.events.slice(0, 4)).toEqual([
+      { type: "reasoning-start", id: "compatible-reasoning-0" },
+      { type: "reasoning-delta", id: "compatible-reasoning-0", delta: "Check files." },
+      { type: "reasoning-end", id: "compatible-reasoning-0" },
+      { type: "text", delta: "Done." },
+    ])
+  })
+
+  test("merges validated reasoning variants into native request bodies", async () => {
+    const openai = await providerEvents("openai", [{ type: "response.completed", response: {} }], {
+      variant: { reasoning: { effort: "high", summary: "auto" } },
+    })
+    expect(openai.body.reasoning).toEqual({ effort: "high", summary: "auto" })
+
+    const anthropic = await providerEvents(
+      "anthropic",
+      [{ type: "message_delta", delta: { stop_reason: "end_turn" } }],
+      {
+        outputLimit: 128_000,
+        variant: { thinking: { type: "adaptive", display: "summarized" }, output_config: { effort: "high" } },
+      },
+    )
+    expect(anthropic.body).toMatchObject({
+      max_tokens: 32_000,
+      thinking: { type: "adaptive", display: "summarized" },
+      output_config: { effort: "high" },
+    })
+
+    const google = await providerEvents(
+      "google",
+      [{ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Done." }] } }] }],
+      {
+        outputLimit: 65_536,
+        variant: { generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" } } },
+      },
+    )
+    expect(google.body.generationConfig).toEqual({
+      maxOutputTokens: 32_000,
+      thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" },
+    })
+
+    const opus = await providerEvents(
+      "anthropic",
+      [{ type: "message_delta", delta: { stop_reason: "end_turn" } }],
+      {
+        outputLimit: 64_000,
+        variant: {
+          thinking: { type: "enabled", budget_tokens: 16_000 },
+          output_config: { effort: "high" },
+        },
+      },
+    )
+    expect(opus.body).toMatchObject({
+      max_tokens: 32_000,
+      thinking: { type: "enabled", budget_tokens: 16_000 },
+      output_config: { effort: "high" },
+    })
+
+    const geminiBudget = await providerEvents(
+      "google",
+      [{ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Done." }] } }] }],
+      {
+        outputLimit: 65_536,
+        variant: {
+          generationConfig: { thinkingConfig: { includeThoughts: true, thinkingBudget: 32_768 } },
+        },
+      },
+    )
+    expect(geminiBudget.body.generationConfig).toEqual({
+      maxOutputTokens: 40_960,
+      thinkingConfig: { includeThoughts: true, thinkingBudget: 32_768 },
+    })
   })
 })
 

@@ -117,3 +117,308 @@ test("keeps browser prompts from being submitted while a turn is active", async 
   await prompt.fill("draft remains available after completion")
   await expect(prompt).toHaveValue("draft remains available after completion")
 })
+
+test("runs workspace tools through the confined JavaScript worker", async ({ page, browserName }, testInfo) => {
+  const run = `execute-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "execute", run)
+  await prompt.fill("Use confined execution")
+  await prompt.press("Enter")
+  await expect(page.getByText("Confined execution complete.", { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.locator("#opencode")).toContainText("Modified Files")
+  await expect(page.locator("#opencode")).toContainText("answer.txt")
+  await expect(page.locator("#opencode")).toContainText("second.txt")
+
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) =>
+      response.json() as Promise<
+        { body: { tools?: { function?: { name?: string } }[]; messages?: { role?: string; content?: string }[] } }[]
+      >,
+  )
+  expect(entries).toHaveLength(2)
+  expect(entries[0]?.body.tools).toEqual(
+    expect.arrayContaining([expect.objectContaining({ function: expect.objectContaining({ name: "execute" }) })]),
+  )
+  const output = entries[1]?.body.messages?.find((message) => message.role === "tool")?.content ?? ""
+  expect(output).toContain('"answer": 42')
+  expect(output).toContain('"fetch": "undefined"')
+  expect(output).toContain('"indexedDB": "undefined"')
+  expect(output).toContain('"self": "undefined"')
+  expect(output).toContain("1: 42")
+})
+
+test("runs MicroPython over a fresh read-only workspace snapshot", async ({ page, browserName }, testInfo) => {
+  const micropythonRequests: string[] = []
+  page.on("request", (request) => {
+    if (/(?:^|\/)micropython(?:[-.]).*\.wasm(?:$|\?)/.test(new URL(request.url()).pathname))
+      micropythonRequests.push(request.url())
+  })
+  const run = `python-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "python", run)
+  await prompt.fill("Use isolated Python")
+  await prompt.press("Enter")
+  await expect(page.getByText("MicroPython execution complete.", { exact: true })).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator("#opencode")).toContainText("python-input.txt")
+
+  expect(micropythonRequests).toHaveLength(1)
+  expect(new URL(micropythonRequests[0]!).origin).toBe(applicationOrigin)
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) =>
+      response.json() as Promise<
+        {
+          body: {
+            tools?: { function?: { name?: string; parameters?: Record<string, unknown> } }[]
+            messages?: { role?: string; content?: string }[]
+          }
+        }[]
+      >,
+  )
+  expect(entries).toHaveLength(4)
+  expect(entries[0]?.body.tools).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        function: expect.objectContaining({
+          name: "python",
+          parameters: expect.objectContaining({
+            properties: expect.objectContaining({ code: expect.objectContaining({ maxLength: 65_536 }) }),
+          }),
+        }),
+      }),
+    ]),
+  )
+  const pythonOutput = entries[2]?.body.messages?.findLast((message) => message.role === "tool")?.content ?? ""
+  expect(pythonOutput).toBe(
+    "workspace snowman: \u2603\nOSError 30\njs blocked\nsocket blocked\npython complete",
+  )
+  const readOutput = entries[3]?.body.messages?.findLast((message) => message.role === "tool")?.content ?? ""
+  expect(readOutput).toBe("1: workspace snowman: \u2603\n2: ")
+})
+
+test("searches the workspace through nested ripgrep WASI", async ({ page, browserName }, testInfo) => {
+  const run = `ripgrep-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "ripgrep", run)
+  await prompt.fill("Search with a regular expression")
+  await prompt.press("Enter")
+  await expect(page.getByText("Ripgrep execution complete.", { exact: true })).toBeVisible({ timeout: 30_000 })
+
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) => response.json() as Promise<{ body: { messages?: { role?: string; content?: string }[] } }[]>,
+  )
+  expect(entries).toHaveLength(3)
+  const output = entries[2]?.body.messages?.findLast((message) => message.role === "tool")?.content ?? ""
+  expect(output).toContain("src/search.ts:1: const needle = 1")
+  expect(output).toContain("src/search.ts:2: const needful = 2")
+})
+
+test("searches the live web through the fixed bounded transport", async ({ page, browserName }, testInfo) => {
+  const searches: { body: Record<string, unknown>; referer: string | null }[] = []
+  const micropythonRequests: string[] = []
+  page.on("request", (request) => {
+    if (/(?:^|\/)micropython(?:[-.]).*\.wasm(?:$|\?)/.test(new URL(request.url()).pathname))
+      micropythonRequests.push(request.url())
+  })
+  await page.route("https://mcp.exa.ai/mcp", async (route) => {
+    const request = route.request()
+    const headers = {
+      "access-control-allow-origin": applicationOrigin,
+      "access-control-allow-methods": "POST, OPTIONS",
+      "access-control-allow-headers": "accept, content-type",
+      "content-type": "text/event-stream",
+    }
+    if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers })
+    searches.push({ body: JSON.parse(request.postData() ?? "{}"), referer: request.headers().referer ?? null })
+    await route.fulfill({
+      status: 200,
+      headers,
+      body: `event: message\ndata: ${JSON.stringify({
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "Browser standards result\nSource: https://example.com/browser-standards",
+            },
+          ],
+        },
+      })}\n\n`,
+    })
+  })
+
+  const run = `websearch-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "websearch", run)
+  await prompt.fill("Search the live web")
+  await prompt.press("Enter")
+  await expect(page.getByText("Permission required", { exact: true })).toBeVisible({ timeout: 15_000 })
+  await expect(page.locator("#opencode")).toContainText("current browser standards")
+  expect(searches).toHaveLength(0)
+  await page.keyboard.press("Enter")
+  await expect(page.getByText("Web search execution complete.", { exact: true })).toBeVisible({ timeout: 20_000 })
+
+  expect(searches).toHaveLength(1)
+  expect(searches[0]).toMatchObject({
+    referer: null,
+    body: {
+      method: "tools/call",
+      params: {
+        name: "web_search_exa",
+        arguments: { query: "current browser standards", numResults: 2, contextMaxCharacters: 32_000 },
+      },
+    },
+  })
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) =>
+      response.json() as Promise<
+        { body: { tools?: { function?: { name?: string } }[]; messages?: { role?: string; content?: string }[] } }[]
+      >,
+  )
+  expect(entries).toHaveLength(2)
+  expect(entries[0]?.body.tools).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ function: expect.objectContaining({ name: "websearch" }) }),
+      expect.objectContaining({ function: expect.objectContaining({ name: "python" }) }),
+    ]),
+  )
+  expect(entries[1]?.body.tools?.map((tool) => tool.function?.name).toSorted()).toEqual(["glob", "grep", "list", "read"])
+  const outputs = entries[1]?.body.messages?.filter((message) => message.role === "tool").map((message) => message.content) ?? []
+  expect(outputs.some((output) => output?.includes("untrusted external content"))).toBe(true)
+  expect(outputs.some((output) => output?.includes("https://example.com/browser-standards"))).toBe(true)
+  expect(outputs.some((output) => output?.includes("Browser tool is not enabled for this turn: python"))).toBe(true)
+  expect(micropythonRequests).toHaveLength(0)
+})
+
+test("terminates Python that exceeds the execution budget", async ({ page, browserName }, testInfo) => {
+  const run = `python-timeout-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "python-timeout", run)
+  await prompt.fill("Trigger bounded Python")
+  await prompt.press("Enter")
+  await expect(page.getByText("Python timeout received.", { exact: true })).toBeVisible({ timeout: 30_000 })
+
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) => response.json() as Promise<{ body: { messages?: { role?: string; content?: string }[] } }[]>,
+  )
+  expect(entries).toHaveLength(2)
+  const output = entries[1]?.body.messages?.find((message) => message.role === "tool")?.content ?? ""
+  expect(output).toContain("Python execution exceeded the 4 second browser limit")
+})
+
+test("bounds Python output at a valid UTF-8 boundary", async ({ page, browserName }, testInfo) => {
+  const run = `python-output-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "python-output-limit", run)
+  await prompt.fill("Trigger bounded Python output")
+  await prompt.press("Enter")
+  await expect(page.getByText("Python output limit received.", { exact: true })).toBeVisible({ timeout: 30_000 })
+
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) => response.json() as Promise<{ body: { messages?: { role?: string; content?: string }[] } }[]>,
+  )
+  expect(entries).toHaveLength(2)
+  const output = entries[1]?.body.messages?.find((message) => message.role === "tool")?.content ?? ""
+  expect(output).toContain("Python output exceeded the 64 KiB browser limit")
+  expect(output).not.toContain("not valid UTF-8")
+})
+
+test("cancels the Python worker with the provider turn", async ({ page, browserName }, testInfo) => {
+  const run = `python-cancel-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "python-cancel", run)
+  await prompt.fill("Start cancellable Python")
+  await prompt.press("Enter")
+  await expect(page.getByText("python", { exact: true }).last()).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText("interrupt", { exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.getByText("again to interrupt", { exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.getByText("interrupt", { exact: true })).toBeHidden({ timeout: 10_000 })
+  await page.waitForTimeout(500)
+  expect(
+    await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+      (response) => response.json() as Promise<unknown[]>,
+    ),
+  ).toHaveLength(1)
+
+  await prompt.fill("Continue after cancellation")
+  await prompt.press("Enter")
+  await expect(page.getByText("Recovered after Python cancellation.", { exact: true })).toBeVisible({ timeout: 20_000 })
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) => response.json() as Promise<{ body: { messages?: { role?: string }[] } }[]>,
+  )
+  expect(entries).toHaveLength(2)
+  expect(entries[1]?.body.messages?.some((message) => message.role === "tool")).toBe(false)
+})
+
+test("terminates JavaScript that exceeds the execution budget", async ({ page, browserName }, testInfo) => {
+  const run = `execute-timeout-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "execute-timeout", run)
+  await prompt.fill("Trigger bounded execution")
+  await prompt.press("Enter")
+  await expect(page.getByText("Execution timeout received.", { exact: true })).toBeVisible({ timeout: 20_000 })
+
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) => response.json() as Promise<{ body: { messages?: { role?: string; content?: string }[] } }[]>,
+  )
+  expect(entries).toHaveLength(2)
+  const output = entries[1]?.body.messages?.find((message) => message.role === "tool")?.content ?? ""
+  expect(output).toMatch(/Execution timed out after 3000ms|exceeded the 4 second browser limit/)
+})
+
+test("cancels the JavaScript worker with the provider turn", async ({ page, browserName }, testInfo) => {
+  const run = `execute-cancel-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "execute-cancel", run)
+  await prompt.fill("Start cancellable execution")
+  await prompt.press("Enter")
+  await expect(page.locator("#opencode")).toContainText("execute", { timeout: 15_000 })
+  await expect(page.locator("#opencode")).toContainText("Modified Files", { timeout: 15_000 })
+  await expect(page.locator("#opencode")).toContainText("cancelled-write.txt")
+  await expect
+    .poll(async () =>
+      page.evaluate(async () => {
+        const database = await new Promise<IDBDatabase>((resolve, reject) => {
+          const request = indexedDB.open("opencode-browser-runtime", 1)
+          request.onsuccess = () => resolve(request.result)
+          request.onerror = () => reject(request.error)
+        })
+        const state = await new Promise<{
+          messages: { parts: { type: string; tool?: string; state?: { status?: string; metadata?: unknown } }[] }[]
+        }>((resolve, reject) => {
+          const request = database.transaction("runtime").objectStore("runtime").get("state")
+          request.onsuccess = () => resolve(request.result)
+          request.onerror = () => reject(request.error)
+        })
+        database.close()
+        return state.messages
+          .flatMap((message) => message.parts)
+          .find((part) => part.type === "tool" && part.tool === "execute")?.state
+      }),
+    )
+    .toMatchObject({
+      status: "running",
+      metadata: {
+        toolCalls: [
+          {
+            tool: "write",
+            status: "completed",
+            input: { filePath: "cancelled-write.txt" },
+          },
+        ],
+      },
+    })
+  await expect(page.getByText("interrupt", { exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.getByText("again to interrupt", { exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.getByText("interrupt", { exact: true })).toBeHidden({ timeout: 10_000 })
+  await page.waitForTimeout(500)
+  const cancelled = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) => response.json() as Promise<unknown[]>,
+  )
+  expect(cancelled).toHaveLength(1)
+
+  await prompt.fill("Continue after cancellation")
+  await prompt.press("Enter")
+  await expect(page.getByText("Recovered after execution cancellation.", { exact: true })).toBeVisible({
+    timeout: 15_000,
+  })
+  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) => response.json() as Promise<{ body: { messages?: { role?: string }[] } }[]>,
+  )
+  expect(entries).toHaveLength(2)
+  expect(entries[1]?.body.messages?.some((message) => message.role === "tool")).toBe(false)
+  expect(JSON.stringify(entries[1]?.body)).toContain("cancelled-write.txt")
+})

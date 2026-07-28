@@ -123,6 +123,54 @@ describe("browser provider catalog", () => {
       { type: "credential", id: "browser-google", label: "Browser API key" },
     ])
   })
+
+  test("projects trusted reasoning variants into both model APIs", () => {
+    const catalog = new BrowserCatalog()
+    const openai = catalog.legacyProvider("openai").models["gpt-5.6"]
+    const anthropic = catalog.legacyProvider("anthropic").models["claude-sonnet-5"]
+    const google = catalog.legacyProvider("google").models["gemini-3.6-flash"]
+
+    expect(Object.keys(openai?.variants ?? {})).toEqual(expect.arrayContaining(["low", "medium", "high"]))
+    expect(Object.keys(anthropic?.variants ?? {})).toEqual(expect.arrayContaining(["low", "medium", "high", "max"]))
+    expect(Object.keys(google?.variants ?? {})).toEqual(expect.arrayContaining(["minimal", "low", "medium", "high"]))
+    expect(catalog.currentModels("openai").find((model) => model.id === "gpt-5.6")?.variants).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: "high", body: { reasoning: { effort: "high", summary: "auto" } } })]),
+    )
+    expect(catalog.variant("openai", "gpt-5.6", "high")).toEqual({
+      reasoning: { effort: "high", summary: "auto" },
+    })
+    expect(catalog.variant("openai", "gpt-5.6", "unsupported")).toBeUndefined()
+    expect(Object.keys(catalog.legacyProvider("openai").models["gpt-5-pro"]?.variants ?? {})).toEqual(["high"])
+    expect(catalog.variant("anthropic", "claude-opus-4-5", "high")).toEqual({
+      thinking: { type: "enabled", budget_tokens: 16_000 },
+      output_config: { effort: "high" },
+    })
+    expect(catalog.variant("anthropic", "claude-sonnet-5", "high")).toEqual({
+      thinking: { type: "adaptive", display: "summarized" },
+      output_config: { effort: "high" },
+    })
+    expect(catalog.variant("google", "gemini-2.5-pro", "max")).toEqual({
+      generationConfig: { thinkingConfig: { includeThoughts: true, thinkingBudget: 32_768 } },
+    })
+    expect(catalog.legacyProvider("google").models["gemma-4-26b-a4b-it"]?.variants).toEqual({})
+  })
+
+  test("treats remote reasoning options as authoritative", () => {
+    const catalog = new BrowserCatalog()
+    const absent = remoteModel("remote-absent-options")
+    const disabled = { ...remoteModel("remote-disabled-options"), reasoning_options: [] }
+    const constrained = {
+      ...remoteModel("remote-constrained-options"),
+      reasoning_options: [{ type: "effort", values: ["high"] }],
+    }
+
+    expect(
+      catalog.applyRemote({ openai: { models: { [absent.id]: absent, [disabled.id]: disabled, [constrained.id]: constrained } } }),
+    ).toBe(3)
+    expect(catalog.legacyProvider("openai").models[absent.id]?.variants).toEqual({})
+    expect(catalog.legacyProvider("openai").models[disabled.id]?.variants).toEqual({})
+    expect(Object.keys(catalog.legacyProvider("openai").models[constrained.id]?.variants ?? {})).toEqual(["high"])
+  })
 })
 
 function remoteModel(id: string) {

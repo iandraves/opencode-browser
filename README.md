@@ -15,7 +15,7 @@ The real OpenCode terminal UI, adapted to run as a static browser application. I
 
 - OpenAI Responses, Anthropic Messages, Gemini, and HTTPS OpenAI-compatible Chat Completions
 - Streaming text and provider-native function calls
-- Sandboxed `read`, `write`, `edit`, `glob`, `grep`, `list`, and `delete` tools
+- Sandboxed workspace tools, confined JavaScript, and one-shot MicroPython 1.28 execution
 - A persistent virtual workspace rooted at `/workspace`
 - Durable sessions, messages, files, UI state, and encrypted provider credentials where browser vault persistence is supported
 - Folder import and versioned workspace bundle import/export
@@ -25,7 +25,7 @@ The real OpenCode terminal UI, adapted to run as a static browser application. I
 
 Model requests go directly from the browser to the selected provider. The provider endpoint must support browser CORS; this project intentionally does not ship a credential-bearing proxy.
 
-The browser runtime has no shell, process execution, host filesystem access, Git runtime, arbitrary tool network access, or binary-file editing. GitHub Pages project sites share a `github.io` origin, so provider credentials are session-only on the hosted demo. WebKit also keeps credentials session-only because it cannot reliably persist the non-extractable vault key. A dedicated custom hostname provides meaningful origin isolation and durable credentials in supported browsers.
+The browser runtime has no shell, process execution, host filesystem access, Git runtime, arbitrary tool network access, or binary-file editing. MicroPython and ripgrep run in bounded disposable workers over read-only workspace snapshots. Its bounded `websearch` tool calls only OpenCode's fixed unauthenticated Exa MCP endpoint. GitHub Pages project sites share a `github.io` origin, so provider credentials are session-only on that fallback deployment. WebKit also keeps credentials session-only because it cannot reliably persist the non-extractable vault key. The dedicated `bookstate.ai` hostname provides meaningful origin isolation and durable credentials in supported browsers.
 
 See [`packages/browser-tui/README.md`](packages/browser-tui/README.md) for the complete capability, security, and browser-support details.
 

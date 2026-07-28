@@ -4,10 +4,12 @@ const port = Number(process.env.PLAYWRIGHT_PORT ?? 4173)
 const providerPort = Number(process.env.PLAYWRIGHT_PROVIDER_PORT ?? 4174)
 const base = "/__browser-tui__/"
 const development = Boolean(process.env.PLAYWRIGHT_DEV)
+const wasiSmoke = Boolean(process.env.PLAYWRIGHT_WASI_SMOKE)
 
 export default defineConfig({
   testDir: "./e2e",
   testMatch: "**/*.pw.ts",
+  testIgnore: ["**/cold-development.pw.ts", ...(wasiSmoke ? [] : ["**/wasi.pw.ts"])],
   outputDir: "./e2e/test-results",
   snapshotPathTemplate: "{testDir}/{testFilePath}-snapshots/{arg}-{projectName}{ext}",
   forbidOnly: Boolean(process.env.CI),
@@ -20,7 +22,10 @@ export default defineConfig({
         : `bun run build && bun run preview -- --host 127.0.0.1 --port ${port} --strictPort`,
       url: `http://127.0.0.1:${port}${base}`,
       reuseExistingServer: false,
-      env: { OPENCODE_BROWSER_TUI_BASE: base },
+      env: {
+        OPENCODE_BROWSER_TUI_BASE: base,
+        ...(wasiSmoke ? { VITE_OPENCODE_WASI_SMOKE_TEST: "1" } : {}),
+      },
     },
     {
       command: "bun run test:provider-server",

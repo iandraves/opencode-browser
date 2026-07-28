@@ -259,11 +259,13 @@ function textMeasurement(
   height: number,
   heightMode: MeasureMode,
   mode: "none" | "char" | "word",
+  intrinsicHeight = false,
 ) {
   const intrinsic = Math.max(1, ...value.split("\n").map((line) => stringWidth(line)))
   const available = widthMode === MeasureMode.Undefined ? intrinsic : Math.max(1, Math.floor(width))
   const lines = wrappedLines(value, available, mode)
   const measuredWidth = mode === "none" ? intrinsic : Math.max(1, ...lines.map((line) => stringWidth(line)))
+  const measuredHeight = Math.max(1, lines.length)
   return {
     width:
       widthMode === MeasureMode.Exactly
@@ -274,10 +276,19 @@ function textMeasurement(
     height:
       heightMode === MeasureMode.Exactly
         ? height
-        : heightMode === MeasureMode.AtMost
-          ? Math.min(height, Math.max(1, lines.length))
-          : Math.max(1, lines.length),
+        : heightMode === MeasureMode.AtMost && !intrinsicHeight
+          ? Math.min(height, measuredHeight)
+          : measuredHeight,
   }
+}
+
+function insideScrollContent(renderable: BaseRenderable) {
+  let parent = renderable.parent
+  while (parent) {
+    if (parent.element.dataset.opentuiScrollContent === "true") return true
+    parent = parent.parent
+  }
+  return false
 }
 
 function measureCellWidth(container: HTMLElement, fallback: number) {
@@ -1388,7 +1399,15 @@ export class TextRenderable extends Renderable {
     super(ctx, options)
     this.node.className = "opentui-text"
     this.yogaNode.setMeasureFunc((width, widthMode, height, heightMode) =>
-      textMeasurement(this.plainText, width, widthMode, height, heightMode, this.wrapModeValue),
+      textMeasurement(
+        this.plainText,
+        width,
+        widthMode,
+        height,
+        heightMode,
+        this.wrapModeValue,
+        insideScrollContent(this),
+      ),
     )
     this.wrapMode = options.wrapMode
     this.truncate = options.truncate
@@ -1416,6 +1435,11 @@ export class TextRenderable extends Renderable {
     return { lineSources, lineCount: lineSources.length }
   }
 
+  protected onResize(_width: number, _height: number) {
+    this.emit("line-info-change")
+    this.requestRender()
+  }
+
   set content(value: unknown) {
     this.node.replaceChildren()
     if (Array.isArray(value)) appendText(this.node, value.map(String).join(""))
@@ -1436,7 +1460,7 @@ export class TextRenderable extends Renderable {
   set wrapMode(value: unknown) {
     this.wrapModeValue = value === "none" ? "none" : value === "char" ? "char" : "word"
     this.node.style.whiteSpace = this.wrapModeValue === "none" ? "pre" : "pre-wrap"
-    this.node.style.overflowWrap = this.wrapModeValue === "char" ? "anywhere" : "normal"
+    this.node.style.overflowWrap = this.wrapModeValue === "none" ? "normal" : "anywhere"
     this.node.style.wordBreak = this.wrapModeValue === "char" ? "break-all" : "normal"
     this.contentChanged()
   }
@@ -1495,6 +1519,9 @@ export class TextareaRenderable extends Renderable {
   private traitsValue: EditorTraits = {}
   private control: HTMLTextAreaElement | HTMLInputElement
   private mirror = document.createElement("div")
+  private cursor = document.createElement("span")
+  private cursorMeasure = document.createElement("div")
+  private cursorProbe = document.createElement("span")
   private submitHandler: (() => void) | undefined
   private contentChangeHandler: (() => void) | undefined
   private cursorChangeHandler: (() => void) | undefined
@@ -1505,6 +1532,12 @@ export class TextareaRenderable extends Renderable {
   private previousValue = ""
   private scrollMarginValue = 0
   private syntaxStyleValue: SyntaxStyle | null = null
+  private showCursorValue = true
+  private cursorColorValue: ColorInput
+  private cursorStyleValue: { style: "block" | "line" | "underline"; blinking: boolean } = {
+    style: "block",
+    blinking: true,
+  }
   editorView = {
     getTotalVirtualLineCount: () => this.virtualLines().length,
     getVirtualLineCount: () => this.virtualLines().length,
@@ -1518,8 +1551,13 @@ export class TextareaRenderable extends Renderable {
     this.node.className = "opentui-editor"
     this.control.className = "opentui-control opentui-editor-input"
     this.mirror.className = "opentui-editor-mirror"
+    this.cursor.className = "opentui-editor-cursor"
+    this.cursorMeasure.className = "opentui-editor-cursor-measure"
+    this.cursorProbe.className = "opentui-editor-cursor-probe"
     this.mirror.setAttribute("aria-hidden", "true")
-    this.node.append(this.mirror, this.control)
+    this.cursor.setAttribute("aria-hidden", "true")
+    this.cursorMeasure.setAttribute("aria-hidden", "true")
+    this.node.append(this.mirror, this.cursorMeasure, this.control, this.cursor)
     this.focusable = true
     this.control.spellcheck = false
     this.control.autocomplete = "off"
@@ -1534,6 +1572,7 @@ export class TextareaRenderable extends Renderable {
         height,
         heightMode,
         this.wrapModeValue,
+        insideScrollContent(this),
       ),
     )
     this.control.addEventListener("input", () => {
@@ -1544,16 +1583,21 @@ export class TextareaRenderable extends Renderable {
       this.previousValue = next
       this.changed(true)
     })
-    const cursor = () => this.cursorChanged()
-    this.control.addEventListener("keyup", cursor)
-    this.control.addEventListener("click", cursor)
-    this.control.addEventListener("select", cursor)
+    const cursorChanged = () => this.cursorChanged()
+    this.control.addEventListener("keyup", cursorChanged)
+    this.control.addEventListener("click", cursorChanged)
+    this.control.addEventListener("select", cursorChanged)
     this.control.addEventListener("focus", () => {
       if (!this.focused) this.focus()
+      this.updateCursor()
+    })
+    this.control.addEventListener("blur", () => {
+      this.updateCursor()
     })
     this.control.addEventListener("scroll", () => {
       this.mirror.scrollTop = this.control.scrollTop
       this.mirror.scrollLeft = this.control.scrollLeft
+      this.updateCursor()
     })
     if (typeof options.initialValue === "string") this.control.value = options.initialValue
     this.previousValue = this.control.value
@@ -1564,6 +1608,8 @@ export class TextareaRenderable extends Renderable {
     this.focusedTextColor = options.focusedTextColor as ColorInput
     this.focusedBackgroundColor = options.focusedBackgroundColor as ColorInput
     this.cursorColor = options.cursorColor as ColorInput
+    this.showCursor = options.showCursor
+    this.cursorStyle = options.cursorStyle
     this.onSubmit = options.onSubmit as (() => void) | undefined
     this.onContentChange = options.onContentChange as (() => void) | undefined
     this.onCursorChange = options.onCursorChange as (() => void) | undefined
@@ -1618,12 +1664,41 @@ export class TextareaRenderable extends Renderable {
   }
 
   set cursorColor(value: ColorInput) {
-    this.control.style.caretColor = colorToCss(value)
+    this.cursorColorValue = value
+    const color = colorToCss(value)
+    if (color) this.cursor.style.setProperty("--opentui-cursor-color", color)
+    if (!color) this.cursor.style.removeProperty("--opentui-cursor-color")
+    this.updateCursor()
   }
 
-  set cursorStyle(_value: unknown) {}
+  get cursorColor() {
+    return this.cursorColorValue
+  }
+
+  set cursorStyle(value: unknown) {
+    const options = typeof value === "object" && value ? (value as Record<string, unknown>) : undefined
+    const requested = typeof value === "string" ? value : options?.style
+    this.cursorStyleValue = {
+      style: requested === "line" || requested === "underline" ? requested : "block",
+      blinking: options?.blinking !== false,
+    }
+    this.cursor.dataset.style = this.cursorStyleValue.style
+    this.cursor.dataset.blinking = String(this.cursorStyleValue.blinking)
+    if (options && "color" in options) this.cursorColor = options.color as ColorInput
+    this.updateCursor()
+  }
+
+  get cursorStyle() {
+    return { ...this.cursorStyleValue }
+  }
+
   set showCursor(value: unknown) {
-    if (value === false) this.control.style.caretColor = "transparent"
+    this.showCursorValue = value !== false
+    this.updateCursor()
+  }
+
+  get showCursor() {
+    return this.showCursorValue
   }
   set tabIndicator(_value: unknown) {}
   set tabIndicatorColor(_value: ColorInput) {}
@@ -1635,13 +1710,15 @@ export class TextareaRenderable extends Renderable {
   set keyAliasMap(_value: unknown) {}
 
   set wrapMode(value: unknown) {
-    this.wrapModeValue = value === "none" ? "none" : value === "char" ? "char" : "word"
+    this.wrapModeValue = this.inputControl ? "none" : value === "none" ? "none" : value === "char" ? "char" : "word"
     this.control.setAttribute("wrap", this.wrapModeValue === "none" ? "off" : "soft")
-    this.control.style.whiteSpace = this.wrapModeValue === "none" ? "pre" : "pre-wrap"
-    this.control.style.overflowWrap = this.wrapModeValue === "char" ? "anywhere" : "normal"
-    this.mirror.style.whiteSpace = this.wrapModeValue === "none" ? "pre" : "pre-wrap"
-    this.mirror.style.overflowWrap = this.wrapModeValue === "char" ? "anywhere" : "normal"
+    ;[this.control, this.mirror, this.cursorMeasure].forEach((element) => {
+      element.style.whiteSpace = this.wrapModeValue === "none" ? "pre" : "pre-wrap"
+      element.style.overflowWrap = this.wrapModeValue === "none" ? "normal" : "anywhere"
+      element.style.wordBreak = this.wrapModeValue === "char" ? "break-all" : "normal"
+    })
     this.markMeasureDirty()
+    this.updateCursor()
   }
 
   get wrapMode() {
@@ -1742,6 +1819,8 @@ export class TextareaRenderable extends Renderable {
 
   set scrollY(value: number) {
     this.control.scrollTop = Math.max(0, value) * this.ctxValue.cellHeight
+    this.mirror.scrollTop = this.control.scrollTop
+    this.updateCursor()
   }
 
   get lineCount() {
@@ -2059,11 +2138,17 @@ export class TextareaRenderable extends Renderable {
   focus() {
     super.focus()
     this.control.focus({ preventScroll: true })
+    this.updateCursor()
   }
 
   blur() {
     super.blur()
     this.control.blur()
+    this.updateCursor()
+  }
+
+  protected onResize(_width: number, _height: number) {
+    this.updateCursor()
   }
 
   addHighlight(_line: number, _highlight: unknown) {}
@@ -2200,6 +2285,41 @@ export class TextareaRenderable extends Renderable {
       }
     }
     this.cursorChangeHandler?.()
+    this.updateCursor()
+  }
+
+  private updateCursor() {
+    const start = this.control.selectionStart ?? 0
+    const end = this.control.selectionEnd ?? start
+    const visible =
+      this.showCursorValue && this.focused && document.activeElement === this.control && start === end
+    this.cursor.hidden = !visible
+    if (!visible) return
+
+    const index = this.domCursorIndex()
+    this.cursorMeasure.replaceChildren(
+      document.createTextNode(this.plainText.slice(0, index)),
+      this.cursorProbe,
+      document.createTextNode(this.plainText.slice(index)),
+    )
+    this.cursorMeasure.scrollTop = this.control.scrollTop
+    this.cursorMeasure.scrollLeft = this.control.scrollLeft
+    const measure = this.cursorMeasure.getBoundingClientRect()
+    const probe = this.cursorProbe.getBoundingClientRect()
+    const column = Math.round((probe.left - measure.left) / this.ctxValue.cellWidth)
+    const row = Math.round((probe.top - measure.top) / this.ctxValue.cellHeight)
+    const width = this.node.clientWidth || this.width * this.ctxValue.cellWidth
+    const height = this.node.clientHeight || this.height * this.ctxValue.cellHeight
+    const measuredX = column * this.ctxValue.cellWidth
+    const cursorWidth = this.cursorStyleValue.style === "line" ? 2 : this.ctxValue.cellWidth
+    const x = measuredX + cursorWidth > width + 0.5 ? Math.max(0, width - cursorWidth) : measuredX
+    const y = row * this.ctxValue.cellHeight
+    if (x < 0 || y < 0 || x >= width || y + this.ctxValue.cellHeight > height + 0.5) {
+      this.cursor.hidden = true
+      return
+    }
+    this.cursor.style.left = `${x}px`
+    this.cursor.style.top = `${y}px`
   }
 
   private markMeasureDirty() {
@@ -2216,7 +2336,7 @@ export function isEditBufferRenderable(value: unknown): value is TextareaRendera
 
 export class InputRenderable extends TextareaRenderable {
   constructor(ctx: CliRenderer, options: RenderableOptions = {}) {
-    super(ctx, options, "input")
+    super(ctx, { ...options, height: 1, minHeight: 1, maxHeight: 1, wrapMode: "none" }, "input")
   }
 }
 
@@ -2261,6 +2381,7 @@ export class ScrollBoxRenderable extends BoxRenderable {
     this.wrapper = this
     this.viewport = this
     this.content = new BoxRenderable(ctx, { id: `${this.id}-content`, width: "100%", flexShrink: 0 })
+    this.content.element.dataset.opentuiScrollContent = "true"
     this.horizontalScrollBar = new BoxRenderable(ctx, { id: `${this.id}-horizontal-scrollbar`, visible: false })
     this.verticalScrollBar = new BoxRenderable(ctx, { id: `${this.id}-vertical-scrollbar`, visible: false })
     super.add(this.content)
@@ -2712,7 +2833,7 @@ export class DiffRenderable extends Renderable {
         height:
           heightMode === MeasureMode.Exactly
             ? height
-            : heightMode === MeasureMode.AtMost
+            : heightMode === MeasureMode.AtMost && !insideScrollContent(this)
               ? Math.min(height, measuredHeight)
               : measuredHeight,
       }
@@ -3140,7 +3261,8 @@ export class DiffRenderable extends Renderable {
     content.textContent = side.content || " "
     content.style.color = colorToCss(this.foreground)
     content.style.whiteSpace = this.wrapModeValue === "none" ? "pre" : "pre-wrap"
-    content.style.overflowWrap = this.wrapModeValue === "char" ? "anywhere" : "normal"
+    content.style.overflowWrap = this.wrapModeValue === "none" ? "normal" : "anywhere"
+    content.style.wordBreak = this.wrapModeValue === "char" ? "break-all" : "normal"
     const override = this.lineColors.get(line)
     const overrideContent =
       typeof override === "object" && override !== null && !(override instanceof RGBA) ? override.content : override
@@ -3176,7 +3298,7 @@ export class LineNumberRenderable extends BoxRenderable {
     super(ctx, options)
     this.gutter.className = "opentui-line-numbers"
     this.node.prepend(this.gutter)
-    this.minimumWidth = Math.max(1, numeric(options.minWidth, 3))
+    this.minimumWidth = Math.max(0, numeric(options.minWidth, 3))
     this.gutterPadding = Math.max(0, numeric(options.paddingRight, 1))
     this.numberOffset = numeric(options.lineNumberOffset)
     this.lineNumbersVisible = options.showLineNumbers !== false
@@ -3184,7 +3306,7 @@ export class LineNumberRenderable extends BoxRenderable {
   }
 
   set minWidth(value: unknown) {
-    this.minimumWidth = Math.max(1, numeric(value, 3))
+    this.minimumWidth = Math.max(0, numeric(value, 3))
     this.signature = ""
     this.requestRender()
   }
@@ -3333,15 +3455,14 @@ export class LineNumberRenderable extends BoxRenderable {
       const hidden = continuation || this.hiddenLineNumbers.has(source)
       const number = this.customLineNumbers.get(source) ?? source + 1 + this.numberOffset
       const sign = this.sign(this.lineSigns.get(source))
-      return { source, hidden, number, ...sign }
+      return { source, continuation, hidden, number, ...sign }
     })
-    const numberWidth = Math.max(this.minimumWidth, ...values.map((value) => String(value.number).length))
-    const width = Math.max(
-      1,
-      numberWidth +
-        this.gutterPadding +
-        Math.max(0, ...values.map((value) => value.before.length + value.after.length)),
-    )
+    const maxLineNumber = Math.max(sources.length + this.numberOffset, ...this.customLineNumbers.values())
+    const digits = maxLineNumber > 0 ? Math.floor(Math.log10(maxLineNumber)) + 1 : 1
+    const baseWidth = Math.max(this.minimumWidth, digits + this.gutterPadding + 1)
+    const maxBeforeWidth = Math.max(0, ...values.map((value) => stringWidth(value.before)))
+    const maxAfterWidth = Math.max(0, ...values.map((value) => stringWidth(value.after)))
+    const width = Math.max(1, baseWidth + maxBeforeWidth + maxAfterWidth)
     const padding = this.lineNumbersVisible ? width : 0
     if (padding !== this.gutterWidth) {
       this.gutterWidth = padding
@@ -3355,12 +3476,17 @@ export class LineNumberRenderable extends BoxRenderable {
         const row = document.createElement("span")
         row.className = "opentui-line-number"
         const before = document.createElement("span")
-        before.textContent = value.before
+        const beforeText = value.continuation ? "" : value.before
+        before.textContent = `${" ".repeat(Math.max(0, maxBeforeWidth - stringWidth(beforeText)))}${beforeText}`
         before.style.color = colorToCss(value.beforeColor)
         const number = document.createElement("span")
-        number.textContent = value.hidden ? " ".repeat(numberWidth) : String(value.number).padStart(numberWidth)
+        const numberText = value.hidden ? "" : String(value.number)
+        number.textContent = `${" ".repeat(Math.max(0, baseWidth - this.gutterPadding - numberText.length))}${numberText}`
         const after = document.createElement("span")
-        after.textContent = `${" ".repeat(this.gutterPadding)}${value.after}`
+        const afterText = value.continuation ? "" : value.after
+        after.textContent = `${afterText}${" ".repeat(
+          Math.max(0, maxAfterWidth - stringWidth(afterText) + this.gutterPadding),
+        )}`
         after.style.color = colorToCss(value.afterColor)
         row.append(before, number, after)
         const color = this.lineColors.get(value.source)
@@ -3937,8 +4063,13 @@ function keyName(value: string) {
 }
 
 class BrowserSelection {
+  constructor(
+    private text: string,
+    readonly selectedRenderables: Renderable[] = [],
+  ) {}
+
   getSelectedText() {
-    return window.getSelection()?.toString() ?? ""
+    return this.text
   }
 }
 
@@ -4036,8 +4167,9 @@ export class CliRenderer extends EventEmitter {
         },
         event,
       )
+      const focused = this.currentFocusedRenderable
       this.keyInput.emit("keypress", key)
-      if (!key.propagationStopped) this.currentFocusedRenderable?.dispatchKey(key)
+      if (!key.propagationStopped) focused?.dispatchKey(key)
     }
     const keyup = (event: KeyboardEvent) => {
       this.keyInput.emit(
@@ -4054,15 +4186,40 @@ export class CliRenderer extends EventEmitter {
     }
     const focus = () => this.emit(CliRenderEvents.FOCUS)
     const blur = () => this.emit(CliRenderEvents.BLUR)
+    const restoreEditorFocus = (editor: TextareaRenderable | null) => {
+      setTimeout(() => {
+        if (!editor || this.currentFocusedEditor !== editor || editor.isDestroyed || !editor.focused) return
+        if (!document.hasFocus() || document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement)
+          return
+        const selection = window.getSelection()
+        if (selection && !selection.isCollapsed) return
+        editor.focus()
+      }, 0)
+    }
+    const copySelection = (event: globalThis.MouseEvent) => {
+      const editor = this.currentFocusedEditor
+      const nativeSelection = window.getSelection()
+      if (!nativeSelection || nativeSelection.isCollapsed) {
+        restoreEditorFocus(editor)
+        return
+      }
+      const text = nativeSelection.toString()
+      if (!text || !this.console.onCopySelection) return
+      event.stopPropagation()
+      const copied = this.console.onCopySelection(text)
+      void Promise.resolve(copied).finally(() => restoreEditorFocus(editor))
+    }
     window.addEventListener("keydown", keydown, true)
     window.addEventListener("keyup", keyup, true)
     container.addEventListener("paste", paste, true)
+    container.addEventListener("mouseup", copySelection, true)
     window.addEventListener("focus", focus)
     window.addEventListener("blur", blur)
     this.disposers.push(
       () => window.removeEventListener("keydown", keydown, true),
       () => window.removeEventListener("keyup", keyup, true),
       () => container.removeEventListener("paste", paste, true),
+      () => container.removeEventListener("mouseup", copySelection, true),
       () => window.removeEventListener("focus", focus),
       () => window.removeEventListener("blur", blur),
     )
@@ -4168,7 +4325,7 @@ export class CliRenderer extends EventEmitter {
     this.currentFocusedRenderable = renderable
     this.currentFocusedEditor = renderable instanceof TextareaRenderable ? renderable : null
     renderable._focused = true
-    renderable.element.focus({ preventScroll: true })
+    if (!(renderable instanceof TextareaRenderable)) renderable.element.focus({ preventScroll: true })
     this.emit(CliRenderEvents.FOCUSED_RENDERABLE, renderable, previous)
     this.emit(CliRenderEvents.FOCUSED_EDITOR, this.currentFocusedEditor, previous)
   }
@@ -4181,13 +4338,55 @@ export class CliRenderer extends EventEmitter {
     this.emit(CliRenderEvents.FOCUSED_RENDERABLE, null, renderable)
     this.emit(CliRenderEvents.FOCUSED_EDITOR, null, renderable)
   }
+  private renderableFromNode(node: Node) {
+    let element = node instanceof Element ? node : node.parentElement
+    while (element && this.container.contains(element)) {
+      const id = element instanceof HTMLElement ? element.dataset.opentuiId : undefined
+      let renderable: BaseRenderable | null | undefined =
+        id === this.root.id ? this.root : id ? this.root.findDescendantById(id) : undefined
+      while (renderable && !(renderable instanceof Renderable)) renderable = renderable.parent
+      if (renderable instanceof Renderable && renderable.selectable) return renderable
+      element = element.parentElement
+    }
+    return null
+  }
+
+  private renderablesInSelection(selection: Selection) {
+    const renderables = new Set<Renderable>()
+    for (let index = 0; index < selection.rangeCount; index++) {
+      const range = selection.getRangeAt(index)
+      const add = (node: Node) => {
+        if (!range.intersectsNode(node)) return
+        const renderable = this.renderableFromNode(node)
+        if (renderable) renderables.add(renderable)
+      }
+      add(range.startContainer)
+      add(range.endContainer)
+      if (range.commonAncestorContainer.nodeType === Node.TEXT_NODE) {
+        add(range.commonAncestorContainer)
+        continue
+      }
+      const walker = document.createTreeWalker(range.commonAncestorContainer, NodeFilter.SHOW_TEXT)
+      while (walker.nextNode()) add(walker.currentNode)
+    }
+    return [...renderables]
+  }
+
   getSelection() {
-    return window.getSelection()?.toString() ? new BrowserSelection() : null
+    const selection = window.getSelection()
+    if (selection && !selection.isCollapsed) {
+      const text = selection.toString()
+      if (text) return new BrowserSelection(text, this.renderablesInSelection(selection))
+    }
+    if (this.currentFocusedEditor?.hasSelection())
+      return new BrowserSelection(this.currentFocusedEditor.getSelectedText(), [this.currentFocusedEditor])
+    return null
   }
   get hasSelection() {
     return this.getSelection() !== null
   }
   clearSelection() {
+    this.currentFocusedEditor?.clearSelection()
     window.getSelection()?.removeAllRanges()
   }
   triggerNotification(message: string, title = "OpenCode") {

@@ -5,9 +5,19 @@ export type ProviderToolCall = {
   metadata?: { thoughtSignature?: string }
 }
 
+export type ProviderReasoningMetadata = {
+  openai?: { itemID: string; encryptedContent?: string | null }
+  anthropic?: { signature: string }
+  google?: { thoughtSignature: string }
+  openaiCompatible?: {
+    field: "reasoning" | "reasoning_content" | "reasoning_details"
+    reasoningDetails?: unknown[]
+  }
+}
+
 export type ProviderReasoning = {
   text: string
-  metadata?: { openai?: { itemID: string; encryptedContent?: string | null } }
+  metadata?: ProviderReasoningMetadata
 }
 
 export type ProviderMessage =
@@ -25,14 +35,18 @@ export type ProviderFinishReason = "stop" | "length" | "tool-calls" | "content-f
 export type ProviderEvent =
   | { type: "text"; delta: string }
   | { type: "tool-call"; call: ProviderToolCall }
-  | { type: "reasoning"; reasoning: ProviderReasoning }
+  | { type: "reasoning-start"; id: string; metadata?: ProviderReasoningMetadata }
+  | { type: "reasoning-delta"; id: string; delta: string }
+  | { type: "reasoning-end"; id: string; metadata?: ProviderReasoningMetadata }
   | { type: "finish"; reason: ProviderFinishReason }
 export type ProviderFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
 export type ProviderRequest = {
   providerID: string
   model: string
+  outputLimit?: number
   reasoning?: boolean
+  variant?: Record<string, unknown>
   key: string
   endpoint?: string
   system: string
@@ -87,6 +101,62 @@ const endpoints = {
   anthropic: "https://api.anthropic.com/v1/messages",
 } as const
 
+class ProviderReasoningLifecycle {
+  private active = new Map<string, ProviderReasoningMetadata | undefined>()
+
+  has(id: string) {
+    return this.active.has(id)
+  }
+
+  start(id: string, metadata?: ProviderReasoningMetadata): ProviderEvent[] {
+    if (this.active.has(id)) {
+      this.update(id, metadata)
+      return []
+    }
+    this.active.set(id, metadata)
+    return [{ type: "reasoning-start", id, ...(metadata ? { metadata } : {}) }]
+  }
+
+  delta(id: string, delta: string, metadata?: ProviderReasoningMetadata): ProviderEvent[] {
+    const events = this.start(id, metadata)
+    if (delta) events.push({ type: "reasoning-delta", id, delta })
+    return events
+  }
+
+  update(id: string, metadata?: ProviderReasoningMetadata) {
+    if (!this.active.has(id) || !metadata) return
+    this.active.set(id, mergeReasoningMetadata(this.active.get(id), metadata))
+  }
+
+  end(id: string, metadata?: ProviderReasoningMetadata): ProviderEvent[] {
+    if (!this.active.has(id)) return []
+    const merged = mergeReasoningMetadata(this.active.get(id), metadata)
+    this.active.delete(id)
+    return [{ type: "reasoning-end", id, ...(merged ? { metadata: merged } : {}) }]
+  }
+
+  endAll(except?: string): ProviderEvent[] {
+    return [...this.active.keys()].flatMap((id) => (id === except ? [] : this.end(id)))
+  }
+}
+
+function mergeReasoningMetadata(
+  current: ProviderReasoningMetadata | undefined,
+  next: ProviderReasoningMetadata | undefined,
+): ProviderReasoningMetadata | undefined {
+  if (!next) return current
+  return {
+    ...current,
+    ...next,
+    ...(next.openai ? { openai: { ...current?.openai, ...next.openai } } : {}),
+    ...(next.anthropic ? { anthropic: { ...current?.anthropic, ...next.anthropic } } : {}),
+    ...(next.google ? { google: { ...current?.google, ...next.google } } : {}),
+    ...(next.openaiCompatible
+      ? { openaiCompatible: { ...current?.openaiCompatible, ...next.openaiCompatible } }
+      : {}),
+  }
+}
+
 export async function* streamProvider(input: ProviderRequest): AsyncGenerator<ProviderEvent> {
   if (input.providerID === "openai") return yield* streamOpenAI(input)
   if (input.providerID === "anthropic") return yield* streamAnthropic(input)
@@ -96,6 +166,8 @@ export async function* streamProvider(input: ProviderRequest): AsyncGenerator<Pr
 }
 
 async function* streamOpenAI(input: ProviderRequest): AsyncGenerator<ProviderEvent> {
+  const variant = openAIReasoningVariant(input.variant)
+  const reasoningEnabled = Boolean(input.reasoning || variant)
   const response = await providerFetch(
     input.providerID,
     endpoints.openai,
@@ -115,7 +187,8 @@ async function* streamOpenAI(input: ProviderRequest): AsyncGenerator<ProviderEve
             strict: false,
           }))
         : undefined,
-      include: input.reasoning ? ["reasoning.encrypted_content"] : undefined,
+      include: reasoningEnabled ? ["reasoning.encrypted_content"] : undefined,
+      reasoning: reasoningEnabled ? { ...variant, summary: "auto" } : undefined,
       store: false,
       stream: true,
     },
@@ -124,36 +197,82 @@ async function* streamOpenAI(input: ProviderRequest): AsyncGenerator<ProviderEve
   )
 
   const calls = new Map<string, { id: string; name: string; input: string }>()
-  const reasoning = new Map<string, { text: string; encryptedContent?: string | null }>()
-  let hasToolCall = false
+  const completedCalls: ProviderToolCall[] = []
+  const reasoning = new Map<string, { started: boolean; streamed: boolean; encryptedContent?: string | null }>()
+  const lifecycle = new ProviderReasoningLifecycle()
   for await (const event of serverSentEvents(response, input.providerID)) {
-    if (event.data === "[DONE]") return
+    if (event.data === "[DONE]") {
+      for (const output of lifecycle.endAll()) yield output
+      calls.clear()
+      completedCalls.length = 0
+      throw new Error("OpenAI ended the response stream without a completion event")
+    }
     const value = parseRecord(event.data)
-    if (value?.type === "response.output_text.delta" && typeof value.delta === "string")
+    if (value?.type === "response.output_text.delta" && typeof value.delta === "string" && value.delta) {
+      for (const output of lifecycle.endAll()) yield output
       yield { type: "text", delta: value.delta }
-    if (value?.type === "response.refusal.delta" && typeof value.delta === "string")
+    }
+    if (value?.type === "response.refusal.delta" && typeof value.delta === "string" && value.delta) {
+      for (const output of lifecycle.endAll()) yield output
       yield { type: "text", delta: value.delta }
+    }
     if (value?.type === "response.output_item.added") {
       const item = record(value.item)
       if (item?.type === "function_call" && typeof item.id === "string") {
+        for (const output of lifecycle.endAll()) yield output
         calls.set(item.id, {
           id: typeof item.call_id === "string" ? item.call_id : item.id,
           name: typeof item.name === "string" ? item.name : "",
           input: typeof item.arguments === "string" ? item.arguments : "",
         })
       }
-      if (item?.type === "reasoning" && typeof item.id === "string")
-        reasoning.set(item.id, {
-          text: "",
-          encryptedContent:
-            typeof item.encrypted_content === "string" || item.encrypted_content === null
-              ? item.encrypted_content
-              : undefined,
-        })
+      if (item?.type === "reasoning" && typeof item.id === "string") {
+        const detail = reasoning.get(item.id) ?? { started: false, streamed: false }
+        if (typeof item.encrypted_content === "string" || item.encrypted_content === null)
+          detail.encryptedContent = item.encrypted_content
+        reasoning.set(item.id, detail)
+        for (const output of lifecycle.endAll(item.id)) yield output
+        for (const output of lifecycle.start(item.id, openAIReasoningMetadata(item.id, detail.encryptedContent)))
+          yield output
+        detail.started = true
+      }
     }
-    if (value?.type === "response.reasoning_summary_text.delta" && typeof value.item_id === "string") {
-      const item = reasoning.get(value.item_id)
-      if (item && typeof value.delta === "string") item.text += value.delta
+    if (
+      [
+        "response.reasoning_text.delta",
+        "response.reasoning_summary.delta",
+        "response.reasoning_summary_text.delta",
+      ].includes(String(value?.type)) &&
+      typeof value?.delta === "string" &&
+      value.delta
+    ) {
+      const itemID =
+        typeof value.item_id === "string" ? value.item_id : (reasoning.keys().next().value ?? "openai-reasoning-0")
+      const detail = reasoning.get(itemID) ?? { started: false, streamed: false }
+      detail.started = true
+      detail.streamed = true
+      reasoning.set(itemID, detail)
+      for (const output of lifecycle.delta(itemID, value.delta, openAIReasoningMetadata(itemID, detail.encryptedContent)))
+        yield output
+    }
+    if (
+      [
+        "response.reasoning_text.done",
+        "response.reasoning_summary.done",
+        "response.reasoning_summary_text.done",
+      ].includes(String(value?.type)) &&
+      typeof value?.text === "string" &&
+      value.text
+    ) {
+      const itemID =
+        typeof value.item_id === "string" ? value.item_id : (reasoning.keys().next().value ?? "openai-reasoning-0")
+      const detail = reasoning.get(itemID) ?? { started: false, streamed: false }
+      if (!detail.streamed) {
+        detail.streamed = true
+        for (const output of lifecycle.delta(itemID, value.text, openAIReasoningMetadata(itemID, detail.encryptedContent)))
+          yield output
+      }
+      reasoning.set(itemID, detail)
     }
     if (value?.type === "response.function_call_arguments.delta" && typeof value.item_id === "string") {
       const call = calls.get(value.item_id)
@@ -171,27 +290,43 @@ async function* streamOpenAI(input: ProviderRequest): AsyncGenerator<ProviderEve
         if (typeof item.name === "string") call.name = item.name
         if (typeof item.arguments === "string") call.input = item.arguments
         calls.delete(item.id)
-        hasToolCall = true
-        yield { type: "tool-call", call: toolCall(call) }
+        for (const output of lifecycle.endAll()) yield output
+        completedCalls.push(toolCall(call))
       }
       if (item?.type === "reasoning" && typeof item.id === "string") {
-        const detail = reasoning.get(item.id) ?? { text: "" }
+        const detail = reasoning.get(item.id) ?? { started: false, streamed: false }
         if (typeof item.encrypted_content === "string" || item.encrypted_content === null)
           detail.encryptedContent = item.encrypted_content
-        reasoning.delete(item.id)
-        yield {
-          type: "reasoning",
-          reasoning: {
-            text: detail.text,
-            metadata: { openai: { itemID: item.id, encryptedContent: detail.encryptedContent } },
-          },
+        const summary = openAIReasoningSummary(item)
+        if (!detail.streamed && summary) {
+          detail.streamed = true
+          for (const output of lifecycle.delta(
+            item.id,
+            summary,
+            openAIReasoningMetadata(item.id, detail.encryptedContent),
+          ))
+            yield output
         }
+        reasoning.delete(item.id)
+        if (!lifecycle.has(item.id) && !detail.started)
+          for (const output of lifecycle.start(item.id, openAIReasoningMetadata(item.id, detail.encryptedContent)))
+            yield output
+        for (const output of lifecycle.end(item.id, openAIReasoningMetadata(item.id, detail.encryptedContent)))
+          yield output
       }
     }
-    if (value?.type === "error") throw new Error(providerError(value))
-    if (value?.type === "response.failed")
+    if (value?.type === "error") {
+      for (const output of lifecycle.endAll()) yield output
+      throw new Error(providerError(value))
+    }
+    if (value?.type === "response.failed") {
+      for (const output of lifecycle.endAll()) yield output
       throw new Error(providerError(record(record(value.response)?.error) ?? record(value.response) ?? value))
+    }
     if (value?.type === "response.incomplete") {
+      for (const output of lifecycle.endAll()) yield output
+      calls.clear()
+      completedCalls.length = 0
       const reason = record(record(value.response)?.incomplete_details)?.reason
       yield {
         type: "finish",
@@ -200,21 +335,26 @@ async function* streamOpenAI(input: ProviderRequest): AsyncGenerator<ProviderEve
             ? "length"
             : reason === "content_filter"
               ? "content-filter"
-              : hasToolCall
-                ? "tool-calls"
-                : "unknown",
+              : "unknown",
       }
       return
     }
     if (value?.type === "response.completed") {
-      yield { type: "finish", reason: hasToolCall ? "tool-calls" : "stop" }
+      for (const output of lifecycle.endAll()) yield output
+      if (calls.size) throw new Error("OpenAI completed the response with an unfinished tool call")
+      for (const call of completedCalls) yield { type: "tool-call", call }
+      yield { type: "finish", reason: completedCalls.length ? "tool-calls" : "stop" }
       return
     }
   }
+  for (const output of lifecycle.endAll()) yield output
   throw new Error("OpenAI ended the response stream without a completion event")
 }
 
 async function* streamAnthropic(input: ProviderRequest): AsyncGenerator<ProviderEvent> {
+  const capability = outputTokenCapability(input.outputLimit)
+  const variant = anthropicReasoningVariant(input.variant, capability)
+  const maxTokens = generationOutputLimit(capability, record(variant?.thinking)?.budget_tokens)
   const response = await providerFetch(
     input.providerID,
     endpoints.anthropic,
@@ -234,24 +374,72 @@ async function* streamAnthropic(input: ProviderRequest): AsyncGenerator<Provider
             input_schema: tool.inputSchema,
           }))
         : undefined,
-      max_tokens: 8192,
+      max_tokens: maxTokens,
       stream: true,
+      ...(variant ?? {}),
     },
     input.signal,
     input.fetch,
   )
 
   const calls = new Map<number, { id: string; name: string; input: string }>()
-  let finished = false
+  const completedCalls: ProviderToolCall[] = []
+  const thinking = new Map<number, { id: string; signature: string }>()
+  const lifecycle = new ProviderReasoningLifecycle()
   for await (const event of serverSentEvents(response, input.providerID)) {
+    if (event.data === "[DONE]") {
+      for (const output of lifecycle.endAll()) yield output
+      yield { type: "finish", reason: "stop" }
+      return
+    }
     const value = parseRecord(event.data)
     const delta = record(value?.delta)
-    if (value?.type === "content_block_delta" && delta?.type === "text_delta" && typeof delta.text === "string")
+    if (
+      value?.type === "content_block_delta" &&
+      delta?.type === "text_delta" &&
+      typeof delta.text === "string" &&
+      delta.text
+    ) {
+      for (const output of lifecycle.endAll()) yield output
       yield { type: "text", delta: delta.text }
+    }
     if (value?.type === "content_block_start" && typeof value.index === "number") {
       const block = record(value.content_block)
-      if (block?.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string")
+      if (block?.type === "thinking") {
+        const detail = {
+          id: `anthropic-reasoning-${value.index}`,
+          signature: typeof block.signature === "string" ? block.signature : "",
+        }
+        thinking.set(value.index, detail)
+        for (const output of lifecycle.endAll(detail.id)) yield output
+        for (const output of lifecycle.start(detail.id)) yield output
+        if (detail.signature) lifecycle.update(detail.id, { anthropic: { signature: detail.signature } })
+        if (typeof block.thinking === "string" && block.thinking)
+          for (const output of lifecycle.delta(detail.id, block.thinking)) yield output
+      }
+      if (block?.type === "text" && typeof block.text === "string" && block.text) {
+        for (const output of lifecycle.endAll()) yield output
+        yield { type: "text", delta: block.text }
+      }
+      if (block?.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+        for (const output of lifecycle.endAll()) yield output
         calls.set(value.index, { id: block.id, name: block.name, input: "" })
+      }
+    }
+    if (value?.type === "content_block_delta" && delta?.type === "thinking_delta" && typeof delta.thinking === "string") {
+      const index = typeof value.index === "number" ? value.index : 0
+      const detail = thinking.get(index) ?? { id: `anthropic-reasoning-${index}`, signature: "" }
+      thinking.set(index, detail)
+      for (const output of lifecycle.endAll(detail.id)) yield output
+      for (const output of lifecycle.delta(detail.id, delta.thinking)) yield output
+    }
+    if (value?.type === "content_block_delta" && delta?.type === "signature_delta" && typeof delta.signature === "string") {
+      const index = typeof value.index === "number" ? value.index : 0
+      const detail = thinking.get(index) ?? { id: `anthropic-reasoning-${index}`, signature: "" }
+      detail.signature += delta.signature
+      thinking.set(index, detail)
+      for (const output of lifecycle.start(detail.id)) yield output
+      if (detail.signature) lifecycle.update(detail.id, { anthropic: { signature: detail.signature } })
     }
     if (
       value?.type === "content_block_delta" &&
@@ -263,15 +451,36 @@ async function* streamAnthropic(input: ProviderRequest): AsyncGenerator<Provider
       if (call) call.input += delta.partial_json
     }
     if (value?.type === "content_block_stop" && typeof value.index === "number") {
+      const detail = thinking.get(value.index)
+      if (detail) {
+        thinking.delete(value.index)
+        for (const output of lifecycle.end(
+          detail.id,
+          detail.signature ? { anthropic: { signature: detail.signature } } : undefined,
+        ))
+          yield output
+      }
       const call = calls.get(value.index)
       if (call) {
         calls.delete(value.index)
-        yield { type: "tool-call", call: toolCall(call) }
+        for (const output of lifecycle.endAll()) yield output
+        completedCalls.push(toolCall(call))
       }
     }
-    if (value?.type === "error") throw new Error(providerError(value))
+    if (value?.type === "error") {
+      for (const output of lifecycle.endAll()) yield output
+      throw new Error(providerError(value))
+    }
     if (value?.type === "message_delta") {
       const reason = delta?.stop_reason
+      for (const output of lifecycle.endAll()) yield output
+      if (reason === "tool_use") {
+        if (calls.size) throw new Error("Anthropic ended the response with an unfinished tool call")
+        for (const call of completedCalls) yield { type: "tool-call", call }
+      } else {
+        calls.clear()
+        completedCalls.length = 0
+      }
       yield {
         type: "finish",
         reason:
@@ -285,13 +494,24 @@ async function* streamAnthropic(input: ProviderRequest): AsyncGenerator<Provider
                   ? "stop"
                   : "unknown",
       }
-      finished = true
+      return
+    }
+    if (value?.type === "message_stop") {
+      for (const output of lifecycle.endAll()) yield output
+      calls.clear()
+      completedCalls.length = 0
+      yield { type: "finish", reason: "stop" }
+      return
     }
   }
-  if (!finished) throw new Error("Anthropic ended the response stream without a completion event")
+  for (const output of lifecycle.endAll()) yield output
+  throw new Error("Anthropic ended the response stream without a completion event")
 }
 
 async function* streamGoogle(input: ProviderRequest): AsyncGenerator<ProviderEvent> {
+  const capability = outputTokenCapability(input.outputLimit)
+  const variant = googleReasoningVariant(input.variant, capability)
+  const maxOutputTokens = generationOutputLimit(capability, record(variant?.thinkingConfig)?.thinkingBudget)
   const url = new URL(
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(input.model)}:streamGenerateContent`,
   )
@@ -314,16 +534,25 @@ async function* streamGoogle(input: ProviderRequest): AsyncGenerator<ProviderEve
             },
           ]
         : undefined,
-      generationConfig: { maxOutputTokens: 8192 },
+      generationConfig: { maxOutputTokens, ...(variant ?? {}) },
     },
     input.signal,
     input.fetch,
   )
 
   let callSequence = 0
+  let reasoningSequence = 0
+  let activeReasoningID: string | undefined
   let finish: ProviderFinishReason | undefined
+  const completedCalls: ProviderToolCall[] = []
+  const lifecycle = new ProviderReasoningLifecycle()
   for await (const event of serverSentEvents(response, input.providerID)) {
+    if (event.data === "[DONE]") break
     const value = parseRecord(event.data)
+    if (value?.error) {
+      for (const output of lifecycle.endAll()) yield output
+      throw new Error(providerError(record(value.error) ?? value))
+    }
     const candidates = Array.isArray(value?.candidates) ? value.candidates : []
     for (const candidate of candidates) {
       const candidateValue = record(candidate)
@@ -331,31 +560,55 @@ async function* streamGoogle(input: ProviderRequest): AsyncGenerator<ProviderEve
       const parts = Array.isArray(content?.parts) ? content.parts : []
       for (const part of parts) {
         const item = record(part)
-        if (typeof item?.text === "string") yield { type: "text", delta: item.text }
+        if (item?.thought === true) {
+          if (!activeReasoningID) {
+            activeReasoningID = `google-reasoning-${reasoningSequence}`
+            reasoningSequence += 1
+            for (const output of lifecycle.start(activeReasoningID)) yield output
+          }
+          if (typeof item.thoughtSignature === "string" && item.thoughtSignature)
+            lifecycle.update(activeReasoningID, { google: { thoughtSignature: item.thoughtSignature } })
+          if (typeof item.text === "string" && item.text)
+            for (const output of lifecycle.delta(activeReasoningID, item.text)) yield output
+          continue
+        }
+        if (typeof item?.text === "string" && item.text) {
+          for (const output of lifecycle.endAll()) yield output
+          activeReasoningID = undefined
+          yield { type: "text", delta: item.text }
+        }
         const functionCall = record(item?.functionCall)
         if (typeof functionCall?.name !== "string") continue
+        for (const output of lifecycle.endAll()) yield output
+        activeReasoningID = undefined
         const input = record(functionCall.args) ?? {}
         callSequence += 1
-        yield {
-          type: "tool-call",
-          call: {
-            id: typeof functionCall.id === "string" ? functionCall.id : `gemini_tool_${callSequence}`,
-            name: functionCall.name,
-            input,
-            metadata:
-              typeof item?.thoughtSignature === "string" ? { thoughtSignature: item.thoughtSignature } : undefined,
-          },
-        }
+        completedCalls.push({
+          id: typeof functionCall.id === "string" ? functionCall.id : `gemini_tool_${callSequence}`,
+          name: functionCall.name,
+          input,
+          metadata:
+            typeof item?.thoughtSignature === "string" ? { thoughtSignature: item.thoughtSignature } : undefined,
+        })
       }
       const reason = candidateValue?.finishReason
       if (reason === "STOP") finish = callSequence ? "tool-calls" : "stop"
       if (reason === "MAX_TOKENS") finish = "length"
-      if (["IMAGE_SAFETY", "RECITATION", "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"].includes(String(reason)))
+      if (
+        ["IMAGE_SAFETY", "RECITATION", "SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"].includes(
+          String(reason),
+        )
+      )
         finish = "content-filter"
-      if (reason === "MALFORMED_FUNCTION_CALL") throw new Error("Gemini returned a malformed function call")
+      if (reason === "MALFORMED_FUNCTION_CALL") {
+        for (const output of lifecycle.endAll()) yield output
+        throw new Error("Gemini returned a malformed function call")
+      }
     }
   }
+  for (const output of lifecycle.endAll()) yield output
   if (!finish) throw new Error("Google Gemini ended the response stream without a completion event")
+  if (finish === "tool-calls") for (const call of completedCalls) yield { type: "tool-call", call }
   yield { type: "finish", reason: finish }
 }
 
@@ -382,19 +635,57 @@ async function* streamOpenAICompatible(input: ProviderRequest): AsyncGenerator<P
   )
 
   const calls = new Map<number, { id: string; name: string; input: string }>()
-  let finished = false
+  const lifecycle = new ProviderReasoningLifecycle()
+  let reasoningSequence = 0
+  let activeReasoning:
+    | {
+        id: string
+        field: "reasoning" | "reasoning_content" | "reasoning_details"
+        reasoningDetails: unknown[]
+      }
+    | undefined
+  const closeReasoning = () => {
+    const current = activeReasoning
+    activeReasoning = undefined
+    return current ? lifecycle.end(current.id, openAICompatibleReasoningMetadata(current)) : lifecycle.endAll()
+  }
   for await (const event of serverSentEvents(response, input.providerID)) {
     if (event.data === "[DONE]") {
-      if (!finished) throw new Error("The configured provider ended without a completion reason")
-      return
+      for (const output of closeReasoning()) yield output
+      throw new Error("The configured provider ended without a completion reason")
     }
     const value = parseRecord(event.data)
     const choices = Array.isArray(value?.choices) ? value.choices : []
     for (const choice of choices) {
       const item = record(choice)
       const delta = record(item?.delta)
-      if (typeof delta?.content === "string") yield { type: "text", delta: delta.content }
+      const reasoning = openAICompatibleReasoningDelta(delta)
+      if (reasoning) {
+        if (activeReasoning && activeReasoning.field !== reasoning.field)
+          for (const output of closeReasoning()) yield output
+        if (!activeReasoning) {
+          activeReasoning = {
+            id: `compatible-reasoning-${reasoningSequence}`,
+            field: reasoning.field,
+            reasoningDetails: [],
+          }
+          reasoningSequence += 1
+          for (const output of lifecycle.start(activeReasoning.id, openAICompatibleReasoningMetadata(activeReasoning)))
+            yield output
+        }
+        if (reasoning.reasoningDetails) {
+          if (activeReasoning.reasoningDetails.length + reasoning.reasoningDetails.length > 1024)
+            throw new Error("Provider reasoning metadata exceeded the 1024-entry browser limit")
+          activeReasoning.reasoningDetails.push(...reasoning.reasoningDetails)
+        }
+        for (const output of lifecycle.delta(activeReasoning.id, reasoning.text)) yield output
+      }
+      if (typeof delta?.content === "string" && delta.content) {
+        for (const output of closeReasoning()) yield output
+        yield { type: "text", delta: delta.content }
+      }
       const toolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : []
+      if (toolCalls.length) for (const output of closeReasoning()) yield output
       toolCalls.forEach((value) => {
         const part = record(value)
         if (typeof part?.index !== "number") return
@@ -406,18 +697,26 @@ async function* streamOpenAICompatible(input: ProviderRequest): AsyncGenerator<P
         calls.set(part.index, call)
       })
       if (typeof item?.finish_reason === "string") {
+        for (const output of closeReasoning()) yield output
         const hasToolCall = calls.size > 0
-        for (const [index, call] of [...calls.entries()].toSorted(([left], [right]) => left - right)) {
-          calls.delete(index)
-          yield { type: "tool-call", call: toolCall(call) }
-        }
-        yield { type: "finish", reason: openAIChatFinish(item.finish_reason, hasToolCall) }
-        finished = true
+        const reason = openAIChatFinish(item.finish_reason, hasToolCall)
+        if (reason === "tool-calls")
+          for (const [index, call] of [...calls.entries()].toSorted(([left], [right]) => left - right)) {
+            calls.delete(index)
+            yield { type: "tool-call", call: toolCall(call) }
+          }
+        calls.clear()
+        yield { type: "finish", reason }
+        return
       }
     }
-    if (value?.error) throw new Error(providerError(record(value.error) ?? value))
+    if (value?.error) {
+      for (const output of closeReasoning()) yield output
+      throw new Error(providerError(record(value.error) ?? value))
+    }
   }
-  if (!finished) throw new Error("The configured provider ended the response stream without a completion event")
+  for (const output of closeReasoning()) yield output
+  throw new Error("The configured provider ended the response stream without a completion event")
 }
 
 function openAIResponsesMessages(messages: ProviderMessage[]): Record<string, unknown>[] {
@@ -456,6 +755,7 @@ function openAIChatMessages(messages: ProviderMessage[]) {
     return {
       role: "assistant",
       content: message.content || null,
+      ...openAICompatibleReasoningFields(message.reasoning ?? []),
       tool_calls: message.toolCalls.length
         ? message.toolCalls.map((call) => ({
             id: call.id,
@@ -465,6 +765,28 @@ function openAIChatMessages(messages: ProviderMessage[]) {
         : undefined,
     }
   })
+}
+
+function openAICompatibleReasoningFields(reasoning: ProviderReasoning[]) {
+  const text = { reasoning: [] as string[], reasoning_content: [] as string[] }
+  const reasoningDetails: unknown[] = []
+  reasoning.forEach((part) => {
+    const compatible = part.metadata?.openaiCompatible
+    if (compatible?.field === "reasoning_details" && compatible.reasoningDetails?.length) {
+      reasoningDetails.push(...compatible.reasoningDetails)
+      return
+    }
+    if (compatible?.field === "reasoning") {
+      text.reasoning.push(part.text)
+      return
+    }
+    text.reasoning_content.push(part.text)
+  })
+  return {
+    ...(text.reasoning.length ? { reasoning: text.reasoning.join("") } : {}),
+    ...(text.reasoning_content.length ? { reasoning_content: text.reasoning_content.join("") } : {}),
+    ...(reasoningDetails.length ? { reasoning_details: reasoningDetails } : {}),
+  }
 }
 
 function anthropicMessages(messages: ProviderMessage[]) {
@@ -484,6 +806,11 @@ function anthropicMessages(messages: ProviderMessage[]) {
               },
             ]
           : [
+              ...(message.reasoning ?? []).flatMap((reasoning) => {
+                const signature = reasoning.metadata?.anthropic?.signature
+                if (!signature) return []
+                return [{ type: "thinking", thinking: reasoning.text, signature }]
+              }),
               ...(message.content ? [{ type: "text", text: message.content }] : []),
               ...message.toolCalls.map((call) => ({
                 type: "tool_use",
@@ -512,6 +839,13 @@ function geminiMessages(messages: ProviderMessage[]) {
         : message.role === "tool"
           ? [{ functionResponse: { name: message.name, response: { name: message.name, content: message.content } } }]
           : [
+              ...(message.reasoning ?? []).map((reasoning) => ({
+                text: reasoning.text,
+                thought: true,
+                ...(reasoning.metadata?.google?.thoughtSignature
+                  ? { thoughtSignature: reasoning.metadata.google.thoughtSignature }
+                  : {}),
+              })),
               ...(message.content ? [{ text: message.content }] : []),
               ...message.toolCalls.map((call) => ({
                 functionCall: { name: call.name, args: call.input },
@@ -528,6 +862,130 @@ function geminiMessages(messages: ProviderMessage[]) {
   return result
 }
 
+const openAIEfforts = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+const anthropicEfforts = new Set(["low", "medium", "high", "xhigh", "max"])
+const googleThinkingLevels = new Set(["MINIMAL", "LOW", "MEDIUM", "HIGH"])
+
+function openAIReasoningVariant(value: unknown) {
+  const reasoning = record(record(value)?.reasoning)
+  if (!reasoning || typeof reasoning.effort !== "string" || !openAIEfforts.has(reasoning.effort)) return
+  if (reasoning.summary !== undefined && reasoning.summary !== "auto") return
+  return { effort: reasoning.effort, summary: "auto" as const }
+}
+
+function anthropicReasoningVariant(value: unknown, maxTokens: number) {
+  const input = record(value)
+  const thinking = record(input?.thinking)
+  const output = record(input?.output_config)
+  if (
+    thinking?.type === "adaptive" &&
+    typeof output?.effort === "string" &&
+    anthropicEfforts.has(output.effort)
+  ) {
+    if (thinking.display !== undefined && thinking.display !== "summarized") return
+    return {
+      thinking: { type: "adaptive", ...(thinking.display === "summarized" ? { display: "summarized" } : {}) },
+      output_config: { effort: output.effort },
+    }
+  }
+  if (
+    thinking?.type === "enabled" &&
+    typeof thinking.budget_tokens === "number" &&
+    Number.isInteger(thinking.budget_tokens) &&
+    thinking.budget_tokens > 0 &&
+    thinking.budget_tokens < maxTokens
+  ) {
+    if (output !== undefined && (typeof output.effort !== "string" || !anthropicEfforts.has(output.effort))) return
+    return {
+      thinking: { type: "enabled", budget_tokens: thinking.budget_tokens },
+      ...(typeof output?.effort === "string" ? { output_config: { effort: output.effort } } : {}),
+    }
+  }
+  return
+}
+
+function googleReasoningVariant(value: unknown, maxOutputTokens: number) {
+  const thinking = record(record(record(value)?.generationConfig)?.thinkingConfig)
+  if (!thinking || thinking.includeThoughts !== true) return
+  if (typeof thinking.thinkingLevel === "string" && googleThinkingLevels.has(thinking.thinkingLevel))
+    return { thinkingConfig: { includeThoughts: true, thinkingLevel: thinking.thinkingLevel } }
+  if (
+    typeof thinking.thinkingBudget === "number" &&
+    Number.isInteger(thinking.thinkingBudget) &&
+    thinking.thinkingBudget >= 0 &&
+    thinking.thinkingBudget < maxOutputTokens
+  )
+    return { thinkingConfig: { includeThoughts: true, thinkingBudget: thinking.thinkingBudget } }
+  return
+}
+
+function openAIReasoningMetadata(itemID: string, encryptedContent?: string | null): ProviderReasoningMetadata {
+  return {
+    openai: {
+      itemID,
+      ...(encryptedContent !== undefined ? { encryptedContent } : {}),
+    },
+  }
+}
+
+function openAIReasoningSummary(item: Record<string, unknown>) {
+  if (!Array.isArray(item.summary)) return ""
+  return item.summary
+    .flatMap((value) => {
+      const part = record(value)
+      return part?.type === "summary_text" && typeof part.text === "string" ? [part.text] : []
+    })
+    .join("")
+}
+
+function openAICompatibleReasoningDelta(delta: Record<string, unknown> | undefined) {
+  if (!delta) return
+  if (delta.reasoning_details !== undefined && delta.reasoning_details !== null) {
+    const reasoningDetails = Array.isArray(delta.reasoning_details)
+      ? delta.reasoning_details
+      : [delta.reasoning_details]
+    const text = reasoningDetails.map(openAICompatibleReasoningText).join("")
+    return {
+      field: "reasoning_details" as const,
+      text:
+        text ||
+        (typeof delta.reasoning_content === "string"
+          ? delta.reasoning_content
+          : typeof delta.reasoning === "string"
+            ? delta.reasoning
+            : ""),
+      reasoningDetails,
+    }
+  }
+  if (typeof delta.reasoning_content === "string" && delta.reasoning_content)
+    return { field: "reasoning_content" as const, text: delta.reasoning_content }
+  if (typeof delta.reasoning === "string" && delta.reasoning)
+    return { field: "reasoning" as const, text: delta.reasoning }
+  return
+}
+
+function openAICompatibleReasoningText(value: unknown): string {
+  if (typeof value === "string") return value
+  const input = record(value)
+  if (!input) return ""
+  for (const field of ["text", "content", "summary", "reasoning", "reasoning_content"])
+    if (typeof input[field] === "string") return input[field]
+  return input.delta === value ? "" : openAICompatibleReasoningText(input.delta)
+}
+
+function openAICompatibleReasoningMetadata(input: {
+  field: "reasoning" | "reasoning_content" | "reasoning_details"
+  reasoningDetails: unknown[]
+}): ProviderReasoningMetadata | undefined {
+  if (input.field === "reasoning_content") return
+  return {
+    openaiCompatible: {
+      field: input.field,
+      ...(input.reasoningDetails.length ? { reasoningDetails: [...input.reasoningDetails] } : {}),
+    },
+  }
+}
+
 function toolCall(value: { id: string; name: string; input: string }): ProviderToolCall {
   if (!value.name) throw new Error("Provider returned a tool call without a name")
   const parsed = value.input.trim() ? parseRecord(value.input) : {}
@@ -536,11 +994,23 @@ function toolCall(value: { id: string; name: string; input: string }): ProviderT
 }
 
 function openAIChatFinish(value: string, hasToolCall: boolean): ProviderFinishReason {
-  if (value === "tool_calls" || value === "function_call" || hasToolCall) return "tool-calls"
-  if (value === "stop") return "stop"
+  if (value === "tool_calls" || value === "function_call") return "tool-calls"
+  if (value === "stop") return hasToolCall ? "tool-calls" : "stop"
   if (value === "length") return "length"
   if (value === "content_filter") return "content-filter"
   return "unknown"
+}
+
+function outputTokenCapability(value: number | undefined) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) return 8192
+  return Math.min(value, 128_000)
+}
+
+function generationOutputLimit(capability: number, thinkingBudget: unknown) {
+  const ordinary = Math.min(capability, 32_000)
+  if (typeof thinkingBudget !== "number" || !Number.isInteger(thinkingBudget) || thinkingBudget <= 0)
+    return ordinary
+  return Math.min(capability, Math.max(ordinary, thinkingBudget + 8192))
 }
 
 function geminiSchema(value: Record<string, unknown>): Record<string, unknown> {
@@ -562,6 +1032,9 @@ function geminiSchema(value: Record<string, unknown>): Record<string, unknown> {
       ],
       ["items", value.items === undefined ? undefined : geminiSchema(record(value.items) ?? {})],
       ["minLength", value.minLength],
+      ["maxLength", value.maxLength],
+      ["minimum", value.minimum],
+      ["maximum", value.maximum],
     ].filter((entry) => entry[1] !== undefined),
   )
 }

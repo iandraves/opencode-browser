@@ -27,6 +27,11 @@
   box-sizing: border-box;
 }
 
+::selection {
+  color: HighlightText;
+  background: Highlight;
+}
+
 html,
 body,
 #opencode {
@@ -164,6 +169,7 @@ body {
 }
 
 .opentui-editor-mirror,
+.opentui-editor-cursor-measure,
 .opentui-editor-input {
   position: absolute;
   inset: 0;
@@ -183,6 +189,42 @@ body {
   user-select: none;
 }
 
+.opentui-editor-cursor-measure {
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.opentui-editor-cursor-probe {
+  display: inline-block;
+  width: 0;
+  height: var(--opencode-cell-height);
+  vertical-align: top;
+}
+
+.opentui-editor-cursor {
+  position: absolute;
+  z-index: 2;
+  width: var(--opencode-cell-width);
+  height: var(--opencode-cell-height);
+  background: var(--opentui-cursor-color, currentColor);
+  pointer-events: none;
+}
+
+.opentui-editor-cursor[data-style="line"] {
+  width: 2px;
+}
+
+.opentui-editor-cursor[data-style="underline"] {
+  height: 2px;
+  transform: translateY(calc(var(--opencode-cell-height) - 2px));
+}
+
+.opentui-editor-cursor[data-blinking="true"] {
+  animation: opentui-blink 1s step-end infinite;
+}
+
 .opentui-control {
   resize: none;
   border: 0;
@@ -200,6 +242,7 @@ body {
 .opentui-editor-input {
   color: transparent;
   background: transparent;
+  caret-color: transparent;
   -webkit-text-fill-color: transparent;
 }
 

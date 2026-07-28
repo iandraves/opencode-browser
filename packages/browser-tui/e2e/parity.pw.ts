@@ -308,7 +308,7 @@ test("follows the browser color scheme without forcing a dark terminal palette",
 test("round-trips an encoded browser workspace bundle", async ({ page }) => {
   await page.goto("./")
   await dismissProviderDialog(page)
-  const content = "\uFEFFhello from bundle"
+  const content = Buffer.from([0, 1, 2, 127, 128, 255, 10])
   const bundle = JSON.stringify({
     version: 2,
     files: [{ path: "bundle.txt", data: Buffer.from(content).toString("base64") }],
@@ -322,6 +322,9 @@ test("round-trips an encoded browser workspace bundle", async ({ page }) => {
   await page.getByText("Import browser workspace bundle", { exact: true }).last().click()
   await (await chooser).setFiles({ name: "workspace.json", mimeType: "application/json", buffer: Buffer.from(bundle) })
   await expect(page.locator("#opencode")).toContainText("Imported 1 workspace files")
+
+  await page.reload()
+  await dismissProviderDialog(page)
 
   await page.keyboard.press("Control+p")
   await expect(search).toBeVisible()
@@ -338,7 +341,7 @@ test("round-trips an encoded browser workspace bundle", async ({ page }) => {
   expect(exported.version).toBe(2)
   expect(exported.files).toHaveLength(1)
   expect(exported.files[0]?.path).toBe("bundle.txt")
-  expect(Buffer.from(exported.files[0]!.data, "base64").toString()).toBe(content)
+  expect(Buffer.from(exported.files[0]!.data, "base64")).toEqual(content)
 })
 
 test("throttles live rendering and settles completely when static", async ({ page }) => {
