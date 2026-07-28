@@ -19,6 +19,7 @@
 #include "lexer_dedent.h"
 
 #define CSTACK_SIZE (32 * 1024)
+#define OPENCODE_SYSTEM_EXIT (0x100)
 
 EMSCRIPTEN_KEEPALIVE void mp_opencode_init(int pystack_size, int heap_size) {
     mp_cstack_init_with_sp_here(CSTACK_SIZE);
@@ -57,7 +58,24 @@ EMSCRIPTEN_KEEPALIVE int mp_opencode_exec(const char *src, size_t len) {
         nlr_pop();
         return 0;
     }
-    mp_obj_print_exception(&mp_stderr_print, MP_OBJ_FROM_PTR(nlr.ret_val));
+    mp_obj_base_t *exception = (mp_obj_base_t *)nlr.ret_val;
+    if (mp_obj_is_subclass_fast(MP_OBJ_FROM_PTR(exception->type), MP_OBJ_FROM_PTR(&mp_type_SystemExit))) {
+        mp_obj_t value = mp_obj_exception_get_value(MP_OBJ_FROM_PTR(exception));
+        mp_int_t status = 0;
+        if (value == mp_const_false) {
+            status = 0;
+        } else if (value == mp_const_true) {
+            status = 1;
+        } else if (mp_obj_is_int(value)) {
+            status = mp_obj_int_get_truncated(value);
+        } else if (value != mp_const_none) {
+            mp_obj_print_helper(&mp_stderr_print, value, PRINT_STR);
+            mp_print_str(&mp_stderr_print, "\n");
+            status = 1;
+        }
+        return OPENCODE_SYSTEM_EXIT | (status & 255);
+    }
+    mp_obj_print_exception(&mp_stderr_print, MP_OBJ_FROM_PTR(exception));
     return 1;
 }
 

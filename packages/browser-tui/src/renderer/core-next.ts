@@ -2378,6 +2378,7 @@ export class ScrollBoxRenderable extends BoxRenderable {
   constructor(ctx: CliRenderer, options: RenderableOptions = {}) {
     super(ctx, { ...options, overflow: "hidden" })
     this.node.className = "opentui-scrollbox"
+    this.node.style.touchAction = "pinch-zoom"
     this.wrapper = this
     this.viewport = this
     this.content = new BoxRenderable(ctx, { id: `${this.id}-content`, width: "100%", flexShrink: 0 })
@@ -2425,6 +2426,39 @@ export class ScrollBoxRenderable extends BoxRenderable {
       },
       { passive: false },
     )
+    let touch: { x: number; y: number } | undefined
+    this.node.addEventListener("touchstart", (event) => {
+      if (event.touches.length !== 1) {
+        touch = undefined
+        return
+      }
+      touch = { x: event.touches[0]!.clientX, y: event.touches[0]!.clientY }
+    })
+    this.node.addEventListener(
+      "touchmove",
+      (event) => {
+        if (!touch || event.touches.length !== 1) return
+        const next = event.touches[0]!
+        this.wheelX += (touch.x - next.clientX) / this.ctxValue.cellWidth
+        this.wheelY += (touch.y - next.clientY) / this.ctxValue.cellHeight
+        touch = { x: next.clientX, y: next.clientY }
+        const x = Math.trunc(this.wheelX)
+        const y = Math.trunc(this.wheelY)
+        this.wheelX -= x
+        this.wheelY -= y
+        if (!x && !y) return
+        this.scrollBy({ x, y })
+        event.preventDefault()
+      },
+      { passive: false },
+    )
+    const endTouch = () => {
+      touch = undefined
+      this.wheelX = 0
+      this.wheelY = 0
+    }
+    this.node.addEventListener("touchend", endTouch)
+    this.node.addEventListener("touchcancel", endTouch)
   }
 
   add(value: unknown, index = this.content?.getChildrenCount() ?? 0) {

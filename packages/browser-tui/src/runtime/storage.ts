@@ -375,6 +375,10 @@ export class RuntimeStorage {
     }))
   }
 
+  workspaceFilePaths() {
+    return this.state.files.map((file) => file.path)
+  }
+
   workspaceFileInfo(filePath: string) {
     const path = normalizeWorkspacePath(filePath)
     const file = this.state.files.find((item) => item.path === path)
@@ -414,6 +418,24 @@ export class RuntimeStorage {
     const path = normalizeWorkspacePath(filePath)
     const file = this.state.files.find((item) => item.path === path)
     return file ? this.bytes(file.blob).slice() : undefined
+  }
+
+  workspaceFilesBytesInfo(paths: readonly string[]) {
+    const selected = new Set(paths)
+    return this.state.files.filter((file) => selected.has(file.path)).map((file) => this.workspaceBytesInfo(file))
+  }
+
+  private workspaceBytesInfo(file: WorkspaceBlobFile) {
+    const path = file.path
+    const data = this.bytes(file.blob).slice()
+    let binary = false
+    try {
+      decodeWorkspaceText(data, path)
+    } catch (error) {
+      if (!(error instanceof BinaryWorkspaceFileError)) throw error
+      binary = true
+    }
+    return { path, data, binary }
   }
 
   writeWorkspaceFile(filePath: string, content: string) {

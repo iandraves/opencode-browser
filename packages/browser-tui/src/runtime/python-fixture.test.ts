@@ -66,6 +66,10 @@ test("MicroPython executes with exact output over a read-only workspace", async 
   expect(failed.status).toBe(1)
   expect(failed.stdout).toBe("before\n")
   expect(failed.stderr).toContain("ValueError: bad")
+
+  const exited = execute(runtime, "raise SystemExit((1 << 200) + 7)")
+  expect(exited.status).toBe(0x107)
+  expect(exited.stderr).toBe("")
 })
 
 async function createRuntime(files: Record<string, Uint8Array>) {

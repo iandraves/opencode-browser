@@ -53,6 +53,11 @@ export function normalizeWorkspacePath(value: string) {
   return parts.join("/")
 }
 
+export function isWorkspacePathUnicode(value: string) {
+  const encoded = new TextEncoder().encode(value)
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(encoded) === value
+}
+
 export function workspaceMime(filePath: string) {
   const extension = filePath.split(".").at(-1)?.toLowerCase()
   if (extension === "json") return "application/json"

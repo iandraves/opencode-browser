@@ -9,6 +9,7 @@ import { createBrowserRenderer } from "./renderer/core-next"
 import { directory, events, runtimeFetch } from "./runtime"
 import { registerOpencodeKeymap } from "@opencode-ai/tui/keymap"
 import { browserWorkspaceCommands } from "./workspace"
+import { browserCommandCommands } from "./command"
 
 const root = document.getElementById("opencode")
 if (!root) throw new Error("OpenCode mount element is missing")
@@ -29,7 +30,9 @@ const pluginHost: TuiPluginHost = {
     root.dataset.opencodeStage = "plugins"
     disposeCommands()
     await builtinHost.start(input)
-    disposeCommands = input.api.command?.register(() => browserWorkspaceCommands(input.api)) ?? (() => {})
+    disposeCommands =
+      input.api.command?.register(() => [...browserCommandCommands(input.api), ...browserWorkspaceCommands(input.api)]) ??
+      (() => {})
   },
   async dispose() {
     disposeCommands()

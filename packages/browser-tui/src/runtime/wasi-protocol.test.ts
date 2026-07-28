@@ -45,6 +45,7 @@ describe("browser WASI protocol", () => {
         exitCode: 0,
         stdout: "x".repeat(wasiLimits.stdoutBytes + 1),
         stderr: "",
+        truncated: false,
       }),
     ).toThrow("Invalid WASI stdout")
   })
@@ -113,5 +114,33 @@ describe("browser WASI protocol", () => {
         files: [{ path: `00000000/${"a".repeat(1024)}`, data: new Uint8Array() }],
       }),
     ).not.toThrow()
+    expect(() =>
+      createWasiHostMessage({
+        module: "ripgrep",
+        files: [{ path: "\uFEFFleading.txt", data: new Uint8Array() }],
+      }),
+    ).not.toThrow()
+  })
+
+  test("bounds aggregate workspace path metadata", () => {
+    expect(() =>
+      createWasiHostMessage({
+        module: "ripgrep",
+        files: Array.from({ length: 3100 }, (_, index) => ({
+          path: `${String(index).padStart(4, "0")}-${"x".repeat(690)}.txt`,
+          data: new Uint8Array(),
+        })),
+      }),
+    ).toThrow("paths exceed the aggregate browser limit")
+
+    expect(() =>
+      createWasiHostMessage({
+        module: "ripgrep",
+        files: Array.from({ length: 1000 }, (_, index) => ({
+          path: `${String(index).padStart(4, "0")}/${`${"a/".repeat(99)}value.txt`}`,
+          data: new Uint8Array(),
+        })),
+      }),
+    ).toThrow("paths exceed the aggregate browser limit")
   })
 })

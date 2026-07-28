@@ -28,8 +28,8 @@ export type PythonExecutionOptions = PythonExecutionInput & {
 }
 
 export type PythonExecutionResult =
-  | { ok: true; stdout: string; stderr: string; truncated: boolean }
-  | { ok: false; error: string; stdout: string; stderr: string; truncated: boolean }
+  | { ok: true; exitCode: number; stdout: string; stderr: string; truncated: boolean }
+  | { ok: false; exitCode: number; error: string; stdout: string; stderr: string; truncated: boolean }
 
 export type PythonHostMessage = {
   version: typeof pythonProtocolVersion
@@ -88,12 +88,12 @@ export function parsePythonWorkerMessage(value: unknown): PythonWorkerMessage {
   }
   if (message.type !== "result") throw new PythonProtocolError("Unknown Python worker message")
   if (message.ok === true) {
-    requireKeys(message, ["version", "type", "ok", "stdout", "stderr", "truncated"])
+    requireKeys(message, ["version", "type", "ok", "exitCode", "stdout", "stderr", "truncated"])
     const result = parseOutput(message)
     return { version: pythonProtocolVersion, type: "result", ok: true, ...result }
   }
   if (message.ok !== false) throw new PythonProtocolError("Invalid Python result status")
-  requireKeys(message, ["version", "type", "ok", "error", "stdout", "stderr", "truncated"])
+  requireKeys(message, ["version", "type", "ok", "exitCode", "error", "stdout", "stderr", "truncated"])
   if (typeof message.error !== "string" || pythonUtf8Bytes(message.error) > pythonLimits.errorBytes)
     throw new PythonProtocolError("Invalid Python execution error")
   return {
@@ -113,7 +113,7 @@ export function boundPythonText(value: string, maximum = pythonLimits.outputByte
   const bytes = new TextEncoder().encode(value)
   if (bytes.byteLength <= maximum) return { value, truncated: false }
   const budget = Math.max(0, maximum - pythonUtf8Bytes(marker))
-  const decoded = new TextDecoder().decode(bytes.slice(0, budget))
+  const decoded = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.slice(0, budget))
   return { value: `${decoded.endsWith("\uFFFD") ? decoded.slice(0, -1) : decoded}${marker}`, truncated: true }
 }
 
@@ -128,17 +128,20 @@ export function normalizePythonOutputByte(value: number) {
 }
 
 function parseOutput(value: Record<string, unknown>) {
+  if (!Number.isSafeInteger(value.exitCode) || Number(value.exitCode) < 0 || Number(value.exitCode) > 255)
+    throw new PythonProtocolError("Invalid Python exit code")
   if (typeof value.stdout !== "string" || typeof value.stderr !== "string" || typeof value.truncated !== "boolean")
     throw new PythonProtocolError("Invalid Python output")
   if (pythonUtf8Bytes(value.stdout) + pythonUtf8Bytes(value.stderr) > pythonLimits.outputBytes)
     throw new PythonProtocolError("Python output exceeds 64 KiB")
-  return { stdout: value.stdout, stderr: value.stderr, truncated: value.truncated }
+  return { exitCode: Number(value.exitCode), stdout: value.stdout, stderr: value.stderr, truncated: value.truncated }
 }
 
 function validateCode(value: unknown): asserts value is string {
   if (typeof value !== "string" || value.includes("\0")) throw new PythonProtocolError("Invalid Python source")
   const encoded = new TextEncoder().encode(value)
-  if (new TextDecoder().decode(encoded) !== value) throw new PythonProtocolError("Invalid Python source")
+  if (new TextDecoder("utf-8", { ignoreBOM: true }).decode(encoded) !== value)
+    throw new PythonProtocolError("Invalid Python source")
   if (encoded.byteLength > pythonLimits.sourceBytes) throw new PythonProtocolError("Python source exceeds 64 KiB")
 }
 
@@ -200,7 +203,8 @@ function validWorkspacePath(value: string) {
   )
     throw new PythonProtocolError("Invalid Python workspace file path")
   const encoded = new TextEncoder().encode(value)
-  if (new TextDecoder().decode(encoded) !== value) throw new PythonProtocolError("Invalid Python workspace file path")
+  if (new TextDecoder("utf-8", { ignoreBOM: true }).decode(encoded) !== value)
+    throw new PythonProtocolError("Invalid Python workspace file path")
   return { value, parts: value.split("/"), bytes: encoded.byteLength }
 }
 

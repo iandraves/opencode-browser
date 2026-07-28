@@ -6,6 +6,8 @@ import type {
 } from "./javascript-protocol"
 import type { ProviderTool } from "./provider"
 import type { PythonExecutionOptions, PythonExecutionResult } from "./python-protocol"
+import { selectPythonSnapshot } from "./python-snapshot"
+import { searchRipgrepSnapshot } from "./ripgrep"
 import type { WasiExecutionOptions, WasiExecutionResult } from "./wasi-protocol"
 import { searchWeb } from "./web-search"
 import {
@@ -218,7 +220,7 @@ export const browserTools: ProviderTool[] = [
   {
     name: "python",
     description:
-      "Run one MicroPython 1.28 script in a fresh isolated worker over a read-only snapshot of /workspace. The current directory is /workspace. Use print(...) for results. Browser and JavaScript APIs, tool calls, network access, package installation, stdin, and persistent filesystem writes are unavailable.",
+      "Run one MicroPython 1.28 script in a fresh isolated worker over a read-only snapshot of /workspace. Snapshot files that cannot be represented safely are omitted and reported. The current directory is /workspace. Use print(...) for results. Browser and JavaScript APIs, tool calls, network access, package installation, stdin, and persistent filesystem writes are unavailable.",
     inputSchema: {
       type: "object",
       properties: {
@@ -310,25 +312,30 @@ async function executePythonTool(
 ): Promise<BrowserToolResult> {
   if (!context?.executePython) throw new Error("Python execution is not available outside the browser runtime")
   requireInputKeys(input, ["code"])
-  const files = store.workspaceFilesBytes()
-  const bytes = files.reduce((total, file) => total + file.data.byteLength, 0)
+  const snapshot = selectPythonSnapshot(store.workspaceFilesBytes())
+  const bytes = snapshot.files.reduce((total, file) => total + file.data.byteLength, 0)
   const metadata = {
     runtime: "micropython",
     version: "1.28.0",
-    files: files.length,
+    files: snapshot.files.length,
     bytes,
+    ...(snapshot.omitted ? { omittedFiles: snapshot.omitted } : {}),
   }
-  const result = await context.executePython({ code: requiredString(input, "code", true), files, signal: context.signal })
+  const result = await context.executePython({
+    code: requiredString(input, "code", true),
+    files: snapshot.files,
+    signal: context.signal,
+  })
   if (!result.ok)
     throw new BrowserToolError(
-      [result.stdout ? `stdout:\n${result.stdout}` : "", result.error].filter(Boolean).join("\n"),
+      [snapshot.warning, result.stdout ? `stdout:\n${result.stdout}` : "", result.error].filter(Boolean).join("\n"),
       { ...metadata, error: true, ...(result.truncated ? { truncated: true } : {}) },
     )
   const output = result.stderr
     ? `${result.stdout}${result.stdout && !result.stdout.endsWith("\n") ? "\n" : ""}stderr:\n${result.stderr}`
     : result.stdout || "Python completed without output"
   return {
-    output,
+    output: [snapshot.warning, output].filter(Boolean).join("\n"),
     title: "python",
     metadata: { ...metadata, ...(result.truncated ? { truncated: true } : {}) },
   }
@@ -420,52 +427,34 @@ async function grep(
   const directory = optionalPath(input.path)
   const include = typeof input.include === "string" && input.include ? input.include : undefined
   const searchable = workspaceFiles(store, directory).filter((file) => !file.binary)
-  const files = searchable.map((file, index) => ({
-    path: `${String(index).padStart(8, "0")}/${file.path}`,
+  const files = searchable.map((file) => ({
+    path: file.path,
     data: store.readWorkspaceFileBytes(file.path)!,
   }))
-  const result = await runWasi({
-    module: "ripgrep",
-    args: [
-      "--no-config",
-      "--hidden",
-      "--no-ignore",
-      "--threads=1",
-      "--line-number",
-      "--with-filename",
-      "--no-heading",
-      "--color=never",
-      "--field-match-separator",
-      "\\x1F",
-      ...(include ? ["--glob", include.startsWith("**/") ? include : `**/${include.replace(/^\/+/, "")}`] : []),
-      "--",
-      pattern,
-      ".",
-    ],
-    env: { NO_COLOR: "1", TERM: "dumb" },
+  const result = await searchRipgrepSnapshot({
+    pattern,
     files,
+    include,
     signal: signal ?? new AbortController().signal,
+    execute: runWasi,
   })
   if (result.exitCode > 1) throw new Error(result.stderr.trim() || `ripgrep exited with status ${result.exitCode}`)
-  const lines = result.stdout.split("\n").filter(Boolean)
-  const matches = lines.slice(0, 2000).map((line) => {
-    const [filePath, lineNumber, ...content] = line.split("\x1F")
-    if (!filePath || !lineNumber || !content.length) throw new Error("ripgrep returned malformed match output")
-    const guestPath = filePath.replace(/^\.\//, "")
-    const separator = guestPath.indexOf("/")
-    if (separator === -1) throw new Error("ripgrep returned malformed match output")
-    const index = Number(guestPath.slice(0, separator))
-    const source = searchable[index]
-    if (!Number.isSafeInteger(index) || !source) throw new Error("ripgrep returned an unknown workspace file")
-    return `${source.path}:${lineNumber}: ${content.join("\x1F")}`
-  })
-  const output = matches.join("\n") || "No matches found"
+  const matches = result.lines.slice(0, 2000)
+  const warning = result.omitted
+    ? `ripgrep snapshot omitted ${result.omitted} unsupported or over-limit workspace file${result.omitted === 1 ? "" : "s"}.`
+    : ""
+  const output = [warning, matches.join("\n") || "No matches found"].filter(Boolean).join("\n")
   const bounded = boundOutput(output)
-  const truncated = lines.length > matches.length || bounded !== output
+  const truncated = result.truncated || result.lines.length > matches.length || bounded !== output
   return {
     output: bounded,
     title: pattern,
-    metadata: { engine: "ripgrep-wasi", matches: matches.length, ...(truncated ? { truncated: true } : {}) },
+    metadata: {
+      engine: "ripgrep-wasi",
+      matches: matches.length,
+      ...(result.omitted ? { omittedFiles: result.omitted } : {}),
+      ...(truncated ? { truncated: true } : {}),
+    },
   }
 }
 

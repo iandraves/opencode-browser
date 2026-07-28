@@ -66,27 +66,39 @@ export class RuntimeRunCoordinator {
     this.active?.controller.abort()
   }
 
-  mutate<T>(operation: () => Promise<T>) {
-    return this.enqueueMutation(operation)
+  mutate<T>(operation: () => Promise<T>, signal?: AbortSignal) {
+    return this.enqueueMutation(operation, undefined, signal)
   }
 
   mutateAfterAbort<T>(sessionID: string, operation: () => Promise<T>) {
     return this.enqueueMutation(operation, sessionID)
   }
 
-  private enqueueMutation<T>(operation: () => Promise<T>, abortSessionID?: string) {
+  private enqueueMutation<T>(operation: () => Promise<T>, abortSessionID?: string, signal?: AbortSignal) {
+    if (signal?.aborted) return Promise.reject(new DOMException("The operation was aborted", "AbortError"))
     this.pendingMutations += 1
+    let pending = true
+    const complete = () => {
+      if (!pending) return
+      pending = false
+      this.pendingMutations -= 1
+    }
     const active = this.active
     if (active && active.sessionID === abortSessionID) active.controller.abort()
     const waiting = active?.completed ?? Promise.resolve()
-    const queued = this.mutations.then(() => waiting).then(operation)
+    const queued = this.mutations
+      .then(() => waiting)
+      .then(() => {
+        if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError")
+        return operation()
+      })
     const settled = queued.then(
       (value) => {
-        this.pendingMutations -= 1
+        complete()
         return value
       },
       (error: unknown) => {
-        this.pendingMutations -= 1
+        complete()
         throw error
       },
     )
@@ -94,6 +106,22 @@ export class RuntimeRunCoordinator {
       () => {},
       () => {},
     )
-    return settled
+    if (!signal) return settled
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => {
+        reject(new DOMException("The operation was aborted", "AbortError"))
+      }
+      signal.addEventListener("abort", abort, { once: true })
+      settled.then(
+        (value) => {
+          signal.removeEventListener("abort", abort)
+          resolve(value)
+        },
+        (error: unknown) => {
+          signal.removeEventListener("abort", abort)
+          reject(error)
+        },
+      )
+    })
   }
 }

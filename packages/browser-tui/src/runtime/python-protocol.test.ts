@@ -31,6 +31,16 @@ test("rejects invalid or oversized Python source", () => {
   expect(() => createPythonHostMessage({ code: "x".repeat(pythonLimits.sourceBytes + 1) })).toThrow("exceeds 64 KiB")
 })
 
+test("preserves valid leading byte-order marks", () => {
+  const message = createPythonHostMessage({
+    code: "\uFEFFprint('ok')",
+    files: [{ path: "\uFEFFvalue.py", data: new Uint8Array() }],
+  })
+  expect(message.code.startsWith("\uFEFF")).toBe(true)
+  expect(message.files[0]?.path.startsWith("\uFEFF")).toBe(true)
+  expect(boundPythonText(`\uFEFF${"x".repeat(20)}`, 12, "...").value.startsWith("\uFEFF")).toBe(true)
+})
+
 test("rejects unsafe, duplicate, sparse, and conflicting workspace paths", () => {
   const data = new Uint8Array()
   for (const path of ["", "/absolute", "../escape", "a\\b", "a//b", "a/./b", "control\nname"])
@@ -111,6 +121,7 @@ test("strictly parses bounded Python worker messages", () => {
       version: pythonProtocolVersion,
       type: "result",
       ok: true,
+      exitCode: 0,
       stdout: "ok",
       stderr: "",
       truncated: false,
@@ -125,6 +136,7 @@ test("strictly parses bounded Python worker messages", () => {
       version: pythonProtocolVersion,
       type: "result",
       ok: true,
+      exitCode: 0,
       stdout: "x".repeat(pythonLimits.outputBytes),
       stderr: "x",
       truncated: false,

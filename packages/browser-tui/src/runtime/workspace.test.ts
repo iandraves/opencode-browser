@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test"
-import { findWorkspaceEntries, listWorkspaceEntries, normalizeWorkspacePath, type WorkspaceFile } from "./workspace"
+import {
+  findWorkspaceEntries,
+  isWorkspacePathUnicode,
+  listWorkspaceEntries,
+  normalizeWorkspacePath,
+  type WorkspaceFile,
+} from "./workspace"
 
 const files: WorkspaceFile[] = [
   { path: "README.md", content: "", updated: 1 },
@@ -13,6 +19,9 @@ describe("browser workspace", () => {
     expect(normalizeWorkspacePath("./src/index.ts")).toBe("src/index.ts")
     expect(() => normalizeWorkspacePath("../secret")).toThrow("outside /workspace")
     expect(() => normalizeWorkspacePath("/etc/passwd")).toThrow("outside /workspace")
+    expect(isWorkspacePathUnicode("src/é.ts")).toBe(true)
+    expect(isWorkspacePathUnicode("\uFEFFleading.txt")).toBe(true)
+    expect(isWorkspacePathUnicode("bad-\ud800.txt")).toBe(false)
   })
 
   test("finds files and derived directories", () => {

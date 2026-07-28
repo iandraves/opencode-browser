@@ -12,12 +12,13 @@ This package runs the real OpenCode TUI as a static browser application. It uses
 - Bounded live `websearch` through OpenCode's fixed unauthenticated Exa MCP transport
 - Networkless ripgrep 14.1.1 regular-expression search in a one-shot WASI worker over a read-only workspace snapshot
 - MicroPython 1.28 execution in a fresh one-shot worker over a read-only, binary-safe workspace snapshot
+- A human-only `/command` surface for workspace Python files and constrained ripgrep searches
 - `@file` discovery and file attachment context
 - Durable sessions, messages, workspace manifests, TUI state, and encrypted provider credentials in IndexedDB where browser vault persistence is supported
 - Durable running/completed/error metadata for each confined JavaScript child tool call
 - Folder import and versioned workspace bundle import/export through the TUI command palette
 
-Open the command palette with `ctrl+p`, then search for `Browser` to find workspace commands. Folder import accepts text and binary files and replaces the current virtual workspace. Workspace bundle wire version 2 stores every file as a base64 `{path,data}` entry, so exports round-trip arbitrary bytes.
+Open the command palette with `ctrl+p`, then search for `Browser` to find workspace commands. The `/command` shortcut accepts only `python <workspace-file.py> [args...]` and `rg [approved flags] <pattern> [paths...]`. It does not invoke a shell, expand metacharacters, use environment variables, or search `PATH`, and it is never advertised as a model tool. Folder import accepts text and binary files and replaces the current virtual workspace. Workspace bundle wire version 2 stores every file as a base64 `{path,data}` entry, so exports round-trip arbitrary bytes.
 
 Workspace bytes are immutable SHA-256-addressed blobs. New and migrated workspaces use OPFS only after a write/read/enumerate/delete capability probe succeeds; otherwise they use a namespaced blob area in the existing runtime IndexedDB database. Runtime state version 3 records that backend and reopens only the recorded backend on later loads. Recorded OPFS state is hydrated and orphan-collected before its write probe so quota held by stale blobs can be recovered; it never falls back to another backend. The complete blob set is verified before the worker reports ready. All runtime mutations and manifest publication share one serialized rollback boundary, and public state reads are defensive copies.
 
@@ -39,6 +40,9 @@ The application is static, but model requests leave the browser and go directly 
 - Files are limited to 2 MiB each, 50 MiB of raw workspace bytes total, and 10,000 files. Tool output and search results are bounded.
 - Binary files appear in lists and glob results, are skipped by grep, and can be imported, exported, persisted, and fetched byte-for-byte. Text reads and edits reject NUL-containing or invalid UTF-8 files.
 - Python is MicroPython rather than CPython. Each call receives a point-in-time `/workspace` snapshot and a fresh interpreter, then the worker is terminated. Browser and JavaScript bridges, sockets, network modules, package installation, stdin, and persistent writes are unavailable. Source and combined output are limited to 64 KiB, execution to 4 seconds, the GC heap to 8 MiB, and Wasm memory to a fixed 64 MiB.
+- Model and human-command Python snapshots may omit unsupported paths, path conflicts, or files beyond the interpreter's aggregate metadata limits. Human commands always preserve the requested script. Any omission is reported before script stderr or model-tool output.
+- Human commands accept only JSON-style double-quoted tokens, literal unquoted arguments, workspace `.py` paths, and a fixed allowlist of ripgrep flags. They cannot invoke arbitrary binaries, inline Python, shell syntax, network access, or persistent workspace mutation. Runs are globally serialized with model turns and mutations, cancellable, and output-bounded.
+- Ripgrep snapshots preserve native glob semantics but may omit unsupported paths or files beyond aggregate guest path-metadata limits. Omissions are reported and mark the result as truncated.
 - There is no shell, host filesystem access, arbitrary process execution, arbitrary tool network access, Git runtime, or binary-file editing tool. `websearch` is the only agent network tool and cannot choose its endpoint or request shape. Confined JavaScript, MicroPython, and pinned ripgrep WASI each run inside bounded workers; the native-style guests receive read-only workspace copies and are terminated after one operation.
 
 GitHub Pages cannot set custom response headers. `index.html` includes a CSP meta policy, but response-header-only controls such as `frame-ancestors`, COOP, and COEP require deployment on a host that supports headers.

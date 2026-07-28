@@ -429,8 +429,12 @@ describe("RuntimeStorage binary workspace", () => {
     input[1] = 9
     const first = storage.readWorkspaceFileBytes("asset.bin")!
     first[2] = 9
+    const snapshot = storage.workspaceFilesBytesInfo(["asset.bin"])[0]!
+    snapshot.data[3] = 0
 
     expect(storage.readWorkspaceFileBytes("asset.bin")).toEqual(new Uint8Array([0, 1, 2, 255]))
+    expect(storage.workspaceFilePaths()).toEqual(["asset.bin"])
+    expect(snapshot).toMatchObject({ path: "asset.bin", binary: true })
     expect(storage.workspaceFileInfo("asset.bin")).toMatchObject({ size: 4, binary: true })
     expect(() => storage.workspaceFile("asset.bin")).toThrow("cannot be read as text")
     expect(() => storage.workspaceFiles()).toThrow("cannot be read as text")

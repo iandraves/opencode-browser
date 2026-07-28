@@ -1,6 +1,11 @@
 import type { GlobalEvent } from "@opencode-ai/sdk/v2/client"
 import type { EventSource } from "@opencode-ai/tui/context/sdk"
 import RuntimeWorkerUrl from "./runtime/runtime.worker.ts?worker&url"
+import {
+  parseBrowserCommandResultV1,
+  type BrowserCommandRequestV1,
+  type BrowserCommandResultV1,
+} from "./runtime/command"
 import { protocolVersion, type MainMessage, type WorkerMessage } from "./runtime/types"
 
 export const directory = "/workspace"
@@ -124,6 +129,24 @@ export const runtimeFetch = (async (input: RequestInfo | URL, init?: RequestInit
     worker.postMessage(message, body ? [body] : [])
   })
 }) as typeof fetch
+
+export async function runBrowserCommandV1(
+  input: BrowserCommandRequestV1,
+  signal?: AbortSignal,
+): Promise<BrowserCommandResultV1> {
+  const response = await runtimeFetch("https://opencode.browser/browser/command", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+    signal,
+  })
+  const value = await response.json().catch(() => undefined)
+  if (!response.ok) {
+    const detail = value && typeof value === "object" && "message" in value ? String(value.message) : ""
+    throw new Error(detail || `Browser command failed (${response.status})`)
+  }
+  return parseBrowserCommandResultV1(value)
+}
 
 window.addEventListener(
   "pagehide",

@@ -8,6 +8,7 @@ import {
   findBrowserAgent,
   globMatches,
 } from "./tools"
+import { createWasiHostMessage } from "./wasi-protocol"
 import { normalizeWorkspacePath, type WorkspaceFile } from "./workspace"
 
 function workspace(initial: WorkspaceFile[] = []) {
@@ -102,6 +103,10 @@ describe("browser agents", () => {
 })
 
 describe("browser tools", () => {
+  test("does not advertise a generic command tool to models", () => {
+    expect(browserTools.some((tool) => tool.name === "command")).toBe(false)
+  })
+
   test("writes, edits, and reads workspace files", async () => {
     const store = workspace()
     const wrote = await executeBrowserTool(store, "build", "write", {
@@ -200,11 +205,11 @@ describe("browser tools", () => {
         expect(options.args).toContain("need(le|ful)")
         expect(options.args).toContain("**/*.ts")
         expect(options.files?.map((file) => file.path)).toEqual([
-          "00000000/src/a.ts",
-          "00000001/src/b.tsx",
-          "00000002/README.md",
+          "00000000/README.md",
+          "00000001/src/a.ts",
+          "00000002/src/b.tsx",
         ])
-        return { exitCode: 0, stdout: "./00000000/src/a.ts\x1F1\x1Fconst needle = 1\n", stderr: "" }
+        return { exitCode: 0, stdout: "./00000001/src/a.ts\x1F1\x1Fconst needle = 1\n", stderr: "", truncated: false }
       },
     )
     expect(glob.output).toBe("src/a.ts")
@@ -215,6 +220,7 @@ describe("browser tools", () => {
   test("lists and globs binary files while text operations reject or skip them", async () => {
     const store = workspace([
       { path: "asset.bin", content: "needle\0bytes", updated: 1 },
+      { path: "bad-\ud800.txt", content: "needle", updated: 1 },
       { path: "notes.txt", content: "needle", updated: 1 },
     ])
 
@@ -232,11 +238,11 @@ describe("browser tools", () => {
           undefined,
           async (options) => {
             expect(options.files?.map((file) => file.path)).toEqual(["00000000/notes.txt"])
-            return { exitCode: 0, stdout: "./00000000/notes.txt\x1F1\x1Fneedle\n", stderr: "" }
+            return { exitCode: 0, stdout: "./00000000/notes.txt\x1F1\x1Fneedle\n", stderr: "", truncated: false }
           },
         )
       ).output
-    ).toBe("notes.txt:1: needle")
+    ).toBe("ripgrep snapshot omitted 1 unsupported or over-limit workspace file.\nnotes.txt:1: needle")
     await expect(executeBrowserTool(store, "build", "read", { filePath: "asset.bin" })).rejects.toThrow(
       "cannot be read as text",
     )
@@ -268,6 +274,7 @@ describe("browser tools", () => {
           exitCode: 0,
           stdout: "./00000000/a\x1F1\x1Fneedle one\n./00000001/a/b.txt\x1F1\x1Fneedle two\n",
           stderr: "",
+          truncated: false,
         }
       },
     )
@@ -287,10 +294,45 @@ describe("browser tools", () => {
         exitCode: 0,
         stdout: `${Array.from({ length: 1500 }, (_, index) => `./00000000/large.txt\x1F${index + 1}\x1F${"x".repeat(100)}`).join("\n")}\n`,
         stderr: "",
+        truncated: false,
       }),
     )
     expect(result.output).toContain("... output truncated ...")
     expect(result.metadata).toMatchObject({ matches: 1500, truncated: true })
+  })
+
+  test("bounds broad model ripgrep snapshots to guest path limits", async () => {
+    const files = Array.from({ length: 3100 }, (_, index) => ({
+      path: `${String(index).padStart(4, "0")}-${"x".repeat(690)}.txt`,
+      content: "",
+      updated: 1,
+    }))
+    const run = async (input: WorkspaceFile[]) => {
+      let selected: string[] = []
+      const result = await executeBrowserTool(
+        workspace(input),
+        "build",
+        "grep",
+        { pattern: "needle" },
+        undefined,
+        undefined,
+        undefined,
+        async (options) => {
+          selected = options.files?.map((file) => file.path) ?? []
+          createWasiHostMessage(options)
+          return { exitCode: 1, stdout: "", stderr: "", truncated: false }
+        },
+      )
+      return { result, selected }
+    }
+    const forward = await run(files)
+    const reversed = await run(files.toReversed())
+
+    expect(forward.selected.length).toBeLessThan(files.length)
+    expect(reversed.selected).toEqual(forward.selected)
+    expect(forward.result.output).toContain("unsupported or over-limit workspace files")
+    expect(forward.result.metadata).toMatchObject({ truncated: true })
+    expect(Number(forward.result.metadata.omittedFiles)).toBeGreaterThan(0)
   })
 
   test("matches globstars without regex backtracking", () => {
@@ -399,6 +441,7 @@ describe("browser tools", () => {
     const store = workspace([
       { path: "notes.txt", content: "snowman: \u2603\n", updated: 1 },
       { path: "asset.bin", content: "before\0after", updated: 2 },
+      { path: "bad-\ud800.txt", content: "legacy", updated: 3 },
     ])
     const controller = new AbortController()
     const result = await executeBrowserTool(store, "plan", "python", { code: "print(open('notes.txt').read())" }, {
@@ -410,11 +453,11 @@ describe("browser tools", () => {
       async executePython(options) {
         expect(options.code).toBe("print(open('notes.txt').read())")
         expect(options.signal).toBe(controller.signal)
-        expect(options.files?.map((file) => file.path)).toEqual(["notes.txt", "asset.bin"])
-        expect(new TextDecoder().decode(options.files?.[0]?.data)).toBe("snowman: \u2603\n")
-        expect([...options.files![1]!.data]).toEqual([...new TextEncoder().encode("before\0after")])
+        expect(options.files?.map((file) => file.path)).toEqual(["asset.bin", "notes.txt"])
+        expect([...options.files![0]!.data]).toEqual([...new TextEncoder().encode("before\0after")])
+        expect(new TextDecoder().decode(options.files?.[1]?.data)).toBe("snowman: \u2603\n")
         options.files![0]!.data[0] = 0
-        return { ok: true, stdout: "snowman: \u2603\n", stderr: "", truncated: false }
+        return { ok: true, exitCode: 0, stdout: "snowman: \u2603\n", stderr: "", truncated: false }
       },
       async runTool() {
         throw new Error("not called")
@@ -423,12 +466,45 @@ describe("browser tools", () => {
     })
 
     expect(result).toEqual({
-      output: "snowman: \u2603\n",
+      output: "Python snapshot omitted 1 unsupported, conflicting, or over-limit workspace file.\nsnowman: \u2603\n",
       title: "python",
-      metadata: { runtime: "micropython", version: "1.28.0", files: 2, bytes: 25 },
+      metadata: { runtime: "micropython", version: "1.28.0", files: 2, bytes: 25, omittedFiles: 1 },
     })
     expect(store.workspaceFile("notes.txt")?.content).toBe("snowman: \u2603\n")
     expect(store.saveCount()).toBe(0)
+  })
+
+  test("selects a conflict-free bounded snapshot for model Python", async () => {
+    const result = await executeBrowserTool(
+      workspace([
+        { path: "a", content: "one", updated: 1 },
+        { path: "a/b.txt", content: "two", updated: 1 },
+      ]),
+      "build",
+      "python",
+      { code: "pass" },
+      {
+        signal: new AbortController().signal,
+        tools: browserTools,
+        async executeJavaScript() {
+          throw new Error("not called")
+        },
+        async executePython(options) {
+          expect(options.files?.map((file) => file.path)).toEqual(["a"])
+          return { ok: true, exitCode: 0, stdout: "", stderr: "", truncated: false }
+        },
+        async runTool() {
+          throw new Error("not called")
+        },
+        updateMetadata() {},
+      },
+    )
+
+    expect(result).toEqual({
+      output: "Python snapshot omitted 1 unsupported, conflicting, or over-limit workspace file.\nPython completed without output",
+      title: "python",
+      metadata: { runtime: "micropython", version: "1.28.0", files: 1, bytes: 3, omittedFiles: 1 },
+    })
   })
 
   test("preserves bounded Python failures without accepting extra input fields", async () => {
@@ -441,6 +517,7 @@ describe("browser tools", () => {
       async executePython() {
         return {
           ok: false as const,
+          exitCode: 1,
           error: "Traceback: ValueError",
           stdout: "before\n",
           stderr: "Traceback: ValueError\n",

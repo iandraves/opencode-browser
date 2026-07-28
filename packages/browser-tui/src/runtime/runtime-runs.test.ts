@@ -60,6 +60,53 @@ describe("RuntimeRunCoordinator", () => {
     await Promise.all([running, endpoint])
     expect(events).toEqual(["run", "run-complete", "endpoint"])
   })
+
+  test("removes a cancelled endpoint mutation while an active turn drains", async () => {
+    const runs = new RuntimeRunCoordinator()
+    const turn = deferred<void>()
+    let mutated = false
+    const running = runs.run("session", new AbortController().signal, async () => turn.promise)
+    const controller = new AbortController()
+    const mutation = runs.mutate(async () => {
+      mutated = true
+    }, controller.signal)
+
+    controller.abort()
+    await expect(mutation).rejects.toMatchObject({ name: "AbortError" })
+    turn.resolve(undefined)
+    await running
+    await runs.mutate(async () => {})
+    expect(mutated).toBe(false)
+    await expect(runs.run("next", new AbortController().signal, async () => "ok")).resolves.toBe("ok")
+  })
+
+  test("holds serialization until a cancelled running mutation drains", async () => {
+    const runs = new RuntimeRunCoordinator()
+    const started = deferred<void>()
+    const drained = deferred<void>()
+    const events: string[] = []
+    const controller = new AbortController()
+    const mutation = runs.mutate(async () => {
+      events.push("started")
+      started.resolve(undefined)
+      await drained.promise
+      events.push("drained")
+    }, controller.signal)
+
+    await started.promise
+    controller.abort()
+    await expect(mutation).rejects.toMatchObject({ name: "AbortError" })
+    await expect(runs.run("session", new AbortController().signal, async () => "unexpected")).rejects.toBeInstanceOf(
+      RuntimeRunBusyError,
+    )
+    const trailing = runs.mutate(async () => events.push("trailing"))
+    expect(events).toEqual(["started"])
+
+    drained.resolve(undefined)
+    await trailing
+    expect(events).toEqual(["started", "drained", "trailing"])
+    await expect(runs.run("next", new AbortController().signal, async () => "ok")).resolves.toBe("ok")
+  })
 })
 
 function deferred<T>() {

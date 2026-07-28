@@ -4,8 +4,8 @@ export const micropythonFixture = {
     sha256: "a7295bc8c8cd83c2fdd61968fffbe5718145ebcce9612ed38c0ae99189af04e9",
   },
   wasm: {
-    byteLength: 330_533,
-    sha256: "2c11f3109c1de316755a69cebefc61ba239a43e639d94ccd64276920fbc40d77",
+    byteLength: 331_246,
+    sha256: "78d7e04b6db37b0f22454ff86291d60913e75033a92c428101d2c5d99956a44a",
     allowedImports: [
       { module: "env", name: "invoke_ii", kind: "function" },
       { module: "env", name: "invoke_iiii", kind: "function" },
@@ -55,7 +55,7 @@ export const micropythonFixture = {
       { name: "_emscripten_stack_alloc", kind: "function" },
     ],
     memory: { initialPages: 1024, maximumPages: 1024 },
-    tables: [{ element: "funcref", initialElements: 687, maximumElements: 687 }],
+    tables: [{ element: "funcref", initialElements: 690, maximumElements: 690 }],
   },
   source: {
     name: "MicroPython",

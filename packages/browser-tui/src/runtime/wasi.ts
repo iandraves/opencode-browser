@@ -102,7 +102,12 @@ function run(message: WasiHostMessage, signal: AbortSignal): Promise<WasiExecuti
         fail(new Error(response.error))
         return
       }
-      finish({ exitCode: response.exitCode, stdout: response.stdout, stderr: response.stderr })
+      finish({
+        exitCode: response.exitCode,
+        stdout: response.stdout,
+        stderr: response.stderr,
+        truncated: response.truncated,
+      })
     })
   })
 }

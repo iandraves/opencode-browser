@@ -80,12 +80,13 @@ async function initialize() {
 function execute(module: Awaited<ReturnType<typeof initialize>>, request: ReturnType<typeof parsePythonHostMessage>) {
   try {
     materializeWorkspace(module, request.files)
-    const bytes = module.lengthBytesUTF8(request.code)
+    const code = request.code.startsWith("\uFEFF") ? request.code.slice(1) : request.code
+    const bytes = module.lengthBytesUTF8(code)
     if (bytes > pythonLimits.sourceBytes) throw new Error("Python source exceeded its validated size")
     const pointer = module._malloc(bytes + 1)
     if (!pointer) throw new Error("MicroPython could not allocate the source buffer")
     try {
-      module.stringToUTF8(request.code, pointer, bytes + 1)
+      module.stringToUTF8(code, pointer, bytes + 1)
       post({ version: pythonProtocolVersion, type: "running" })
       const status = module._mp_opencode_exec(pointer, bytes)
       const captured = output.result()
@@ -94,18 +95,33 @@ function execute(module: Awaited<ReturnType<typeof initialize>>, request: Return
           version: pythonProtocolVersion,
           type: "result",
           ok: false,
+          exitCode: 1,
           error: "Python output exceeded the 64 KiB browser limit",
           ...captured,
         })
+      if (status & 0x100) {
+        const exitCode = status & 0xff
+        if (exitCode === 0)
+          return terminal({ version: pythonProtocolVersion, type: "result", ok: true, exitCode, ...captured })
+        return terminal({
+          version: pythonProtocolVersion,
+          type: "result",
+          ok: false,
+          exitCode,
+          error: boundPythonError(captured.stderr.trim() || `Python exited with status ${exitCode}`),
+          ...captured,
+        })
+      }
       if (status !== 0)
         return terminal({
           version: pythonProtocolVersion,
           type: "result",
           ok: false,
+          exitCode: 1,
           error: boundPythonError(captured.stderr.trim() || "Python execution failed"),
           ...captured,
         })
-      terminal({ version: pythonProtocolVersion, type: "result", ok: true, ...captured })
+      terminal({ version: pythonProtocolVersion, type: "result", ok: true, exitCode: 0, ...captured })
     } finally {
       module._free(pointer)
     }
@@ -172,7 +188,9 @@ function decode(chunks: Uint8Array[], allowIncomplete: boolean) {
   }, 0)
   for (let removed = 0; removed <= (allowIncomplete ? 3 : 0); removed++) {
     try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, bytes.byteLength - removed))
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        bytes.subarray(0, bytes.byteLength - removed),
+      )
     } catch {
       continue
     }

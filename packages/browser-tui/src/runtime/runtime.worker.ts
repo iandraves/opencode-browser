@@ -36,6 +36,7 @@ import { RuntimeRunBusyError, RuntimeRunCoordinator } from "./runtime-runs"
 import { executeJavaScript } from "./javascript"
 import { executePython } from "./python"
 import { executeWasi } from "./wasi"
+import { executeBrowserCommandV1, parseBrowserCommandRequestV1 } from "./command"
 import { protocolVersion, type MainMessage, type WorkerMessage } from "./types"
 import {
   browserAgents,
@@ -323,6 +324,7 @@ async function handle(request: Request) {
       return json({ count: 0 })
     }
   }
+  if (method === "POST" && path === "/browser/command") return runBrowserCommand(request)
 
   if (method === "GET" && path === "/api/fs/find") {
     const type = url.searchParams.get("type")
@@ -408,6 +410,44 @@ async function handle(request: Request) {
 function workspaceDiff() {
   const session = storage.snapshot().sessions.toSorted((left, right) => right.time.updated - left.time.updated)[0]
   return session ? storage.sessionDiff(session.id) : []
+}
+
+async function runBrowserCommand(request: Request) {
+  if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")
+    return json({ message: "Browser commands require application/json" }, { status: 415 })
+  const body = await request.arrayBuffer()
+  if (body.byteLength > 128 * 1024)
+    return json({ message: "Browser command requests are limited to 128 KiB" }, { status: 413 })
+  let input
+  try {
+    input = parseBrowserCommandRequestV1(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body)))
+  } catch (error) {
+    return json(
+      { message: error instanceof Error ? error.message : "Browser command request is invalid" },
+      { status: 400 },
+    )
+  }
+  try {
+    const result = await runs.mutate(async () => {
+      if (request.signal.aborted) throw new DOMException("The operation was aborted", "AbortError")
+      const paths = storage.workspaceFilePaths()
+      const selected =
+        input.command === "rg" && input.paths.length
+          ? paths.filter((file) => input.paths.some((path) => !path || file === path || file.startsWith(`${path}/`)))
+          : paths
+      const files = storage.workspaceFilesBytesInfo(selected)
+      return executeBrowserCommandV1(
+        input,
+        files,
+        { executePython, executeRipgrep: executeWasi },
+        request.signal,
+      )
+    }, request.signal)
+    return json(result)
+  } catch (error) {
+    if (request.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error
+    return json({ message: error instanceof Error ? error.message : String(error) }, { status: 500 })
+  }
 }
 
 async function setCredential(providerID: string, request: Request) {

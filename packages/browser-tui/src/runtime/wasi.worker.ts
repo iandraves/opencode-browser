@@ -120,7 +120,12 @@ async function run(request: ReturnType<typeof parseWasiHostMessage>): Promise<Wa
   assertWasiMemorySize(memory, spec.memory)
   const exitCode = runtime.start({ exports: { memory, _start: () => start() } })
   assertWasiMemorySize(memory, spec.memory)
-  return { exitCode, stdout: stdout.text(), stderr: stderr.text() }
+  return {
+    exitCode,
+    stdout: stdout.text(),
+    stderr: stderr.text(),
+    truncated: stdout.truncated() || stderr.truncated(),
+  }
 }
 
 function workspaceTree(files: ReturnType<typeof parseWasiHostMessage>["files"]) {
@@ -145,15 +150,28 @@ function workspaceTree(files: ReturnType<typeof parseWasiHostMessage>["files"]) 
 function output(name: "stdout" | "stderr", limit: number) {
   const bytes = new Uint8Array(limit)
   let size = 0
+  let truncated = false
   return {
     fd: new ConsoleStdout((chunk) => {
       if (!chunk.byteLength) return
-      if (size + chunk.byteLength > limit) throw new Error(`WASI ${name} exceeded ${limit / 1024} KiB`)
-      bytes.set(chunk, size)
-      size += chunk.byteLength
+      const remaining = limit - size
+      if (chunk.byteLength > remaining) truncated = true
+      const accepted = chunk.subarray(0, Math.max(0, remaining))
+      if (accepted.byteLength) bytes.set(accepted, size)
+      size += accepted.byteLength
     }),
     text() {
-      return new TextDecoder().decode(bytes.subarray(0, size))
+      for (let removed = 0; removed <= (truncated ? 3 : 0); removed++) {
+        try {
+          return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size - removed))
+        } catch {
+          continue
+        }
+      }
+      throw new Error(`WASI ${name} was not valid UTF-8`)
+    },
+    truncated() {
+      return truncated
     },
   }
 }

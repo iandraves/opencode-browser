@@ -15,6 +15,9 @@ export const wasiLimits = {
   fileBytes: 2 * 1024 * 1024,
   aggregateFileBytes: 50 * 1024 * 1024,
   filePathBytes: 8192,
+  aggregatePathBytes: 2 * 1024 * 1024,
+  aggregatePathComponents: 100_000,
+  aggregateDirectoryPathBytes: 8 * 1024 * 1024,
   errorBytes: 8 * 1024,
   startupTimeoutMs: 15_000,
   hardTimeoutMs: 15_000,
@@ -39,6 +42,7 @@ export type WasiExecutionResult = {
   exitCode: number
   stdout: string
   stderr: string
+  truncated: boolean
 }
 
 export type WasiHostMessage = {
@@ -120,7 +124,7 @@ export function parseWasiWorkerMessage(value: unknown): WasiWorkerMessage {
     return { version: wasiProtocolVersion, type: "fatal", error: message.error }
   }
   if (message.type !== "result") throw new WasiProtocolError("Unknown WASI worker message")
-  requireKeys(message, ["version", "type", "exitCode", "stdout", "stderr"])
+  requireKeys(message, ["version", "type", "exitCode", "stdout", "stderr", "truncated"])
   return { version: wasiProtocolVersion, type: "result", ...parseWasiExecutionResult(message) }
 }
 
@@ -132,14 +136,17 @@ export function parseWasiExecutionResult(value: unknown): WasiExecutionResult {
     throw new WasiProtocolError("Invalid WASI stdout")
   if (typeof result.stderr !== "string" || wasiUtf8Bytes(result.stderr) > wasiLimits.stderrBytes)
     throw new WasiProtocolError("Invalid WASI stderr")
-  return { exitCode: Number(result.exitCode), stdout: result.stdout, stderr: result.stderr }
+  if (typeof result.truncated !== "boolean") throw new WasiProtocolError("Invalid WASI truncation status")
+  return { exitCode: Number(result.exitCode), stdout: result.stdout, stderr: result.stderr, truncated: result.truncated }
 }
 
 export function boundWasiError(value: string) {
   const bytes = new TextEncoder().encode(value)
   if (bytes.byteLength <= wasiLimits.errorBytes) return value
   const marker = "\n... error truncated ..."
-  const decoded = new TextDecoder().decode(bytes.slice(0, wasiLimits.errorBytes - wasiUtf8Bytes(marker)))
+  const decoded = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+    bytes.slice(0, wasiLimits.errorBytes - wasiUtf8Bytes(marker)),
+  )
   return `${decoded.endsWith("\uFFFD") ? decoded.slice(0, -1) : decoded}${marker}`
 }
 
@@ -189,17 +196,29 @@ function validateEnv(value: unknown[]): asserts value is [string, string][] {
 function validateFiles(value: unknown[]): asserts value is { path: string; data: ArrayBuffer }[] {
   if (value.length > wasiLimits.maxFiles) throw new WasiProtocolError("WASI accepts at most 10,000 workspace files")
   let previous: string | undefined
+  let pathBytes = 0
+  let pathComponents = 0
+  let directoryPathBytes = 0
   const bytes = Array.from(value).reduce<number>((total, input) => {
     const file = requireRecord(input, "WASI workspace file")
     requireKeys(file, ["path", "data"])
     if (typeof file.path !== "string" || !(file.data instanceof ArrayBuffer))
       throw new WasiProtocolError("Invalid WASI workspace file")
     const path = validWorkspacePath(file.path)
+    pathBytes += path.bytes
+    pathComponents += path.components
+    directoryPathBytes += path.directoryBytes
+    if (
+      pathBytes > wasiLimits.aggregatePathBytes ||
+      pathComponents > wasiLimits.aggregatePathComponents ||
+      directoryPathBytes > wasiLimits.aggregateDirectoryPathBytes
+    )
+      throw new WasiProtocolError("WASI workspace paths exceed the aggregate browser limit")
     if (file.data.byteLength > wasiLimits.fileBytes)
-      throw new WasiProtocolError(`WASI workspace file exceeds 2 MiB: ${path}`)
-    if (previous !== undefined && path <= previous)
+      throw new WasiProtocolError(`WASI workspace file exceeds 2 MiB: ${path.value}`)
+    if (previous !== undefined && path.value <= previous)
       throw new WasiProtocolError("WASI workspace files must be unique and sorted")
-    previous = path
+    previous = path.value
     const next = total + file.data.byteLength
     if (next > wasiLimits.aggregateFileBytes)
       throw new WasiProtocolError("WASI workspace files exceed 50 MiB in aggregate")
@@ -210,18 +229,25 @@ function validateFiles(value: unknown[]): asserts value is { path: string; data:
 }
 
 function validWorkspacePath(value: string) {
+  const encoded = new TextEncoder().encode(value)
   if (
     !value ||
     value.startsWith("/") ||
     value.includes("\\") ||
     /[\u0000-\u001f\u007f]/.test(value) ||
     value.split("/").some((part) => !part || part === "." || part === "..") ||
-    wasiUtf8Bytes(value) > wasiLimits.filePathBytes
+    encoded.byteLength > wasiLimits.filePathBytes
   )
     throw new WasiProtocolError("Invalid WASI workspace file path")
-  const encoded = new TextEncoder().encode(value)
-  if (new TextDecoder().decode(encoded) !== value) throw new WasiProtocolError("Invalid WASI workspace file path")
-  return value
+  if (new TextDecoder("utf-8", { ignoreBOM: true }).decode(encoded) !== value)
+    throw new WasiProtocolError("Invalid WASI workspace file path")
+  let components = 1
+  const directoryBytes = encoded.reduce((total, byte, index) => {
+    if (byte !== 0x2f) return total
+    components += 1
+    return total + index + 11
+  }, 0)
+  return { value, bytes: encoded.byteLength, components, directoryBytes }
 }
 
 function requireRecord(value: unknown, name: string): Record<string, unknown> {

@@ -26,13 +26,13 @@ test("runs the pinned WASI smoke module without navigation or external network",
 
   const result = await page.evaluate(async () => {
     const execute = Reflect.get(globalThis, Symbol.for("opencode.browser.wasi.smoke")) as
-      | (() => Promise<{ exitCode: number; stdout: string; stderr: string }>)
+      | (() => Promise<{ exitCode: number; stdout: string; stderr: string; truncated: boolean }>)
       | undefined
     if (!execute) throw new Error("The internal WASI smoke entry is unavailable")
     return execute()
   })
 
-  expect(result).toEqual({ exitCode: 0, stdout: "ok\n", stderr: "" })
+  expect(result).toEqual({ exitCode: 0, stdout: "ok\n", stderr: "", truncated: false })
   expect(page.url()).toBe(location)
   expect(mainNavigations).toBe(navigationCount)
   expect(requests.filter((url) => /\/wasi-smoke(?:-[^/]+)?\.wasm$/.test(new URL(url).pathname))).toHaveLength(1)
@@ -60,13 +60,18 @@ test("runs pinned ripgrep against a read-only Unicode workspace", async ({ page 
 
   const result = await page.evaluate(async () => {
     const execute = Reflect.get(globalThis, Symbol.for("opencode.browser.wasi.ripgrep")) as
-      | (() => Promise<{ exitCode: number; stdout: string; stderr: string }>)
+      | (() => Promise<{ exitCode: number; stdout: string; stderr: string; truncated: boolean }>)
       | undefined
     if (!execute) throw new Error("The internal ripgrep WASI entry is unavailable")
     return execute()
   })
 
-  expect(result).toEqual({ exitCode: 0, stdout: "./src/café.ts\u001f1\u001fconst needle = 1\n", stderr: "" })
+  expect(result).toEqual({
+    exitCode: 0,
+    stdout: "./src/café.ts\u001f1\u001fconst needle = 1\n",
+    stderr: "",
+    truncated: false,
+  })
   expect(requests.filter((url) => /\/ripgrep(?:-[^/]+)?\.wasm$/.test(new URL(url).pathname))).toHaveLength(1)
   expect(requests.filter((url) => new URL(url).origin !== new URL(page.url()).origin)).toEqual([])
   expect(errors).toEqual([])
