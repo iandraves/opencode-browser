@@ -1087,8 +1087,14 @@ function providerReasoningMetadata(part: ReasoningPart): ProviderReasoning["meta
           : undefined,
     }
   const anthropic = record(part.metadata?.anthropic)
-  if (typeof anthropic?.signature === "string" && anthropic.signature)
-    metadata.anthropic = { signature: anthropic.signature }
+  if (
+    (typeof anthropic?.signature === "string" && anthropic.signature) ||
+    typeof anthropic?.redactedData === "string"
+  )
+    metadata.anthropic = {
+      ...(typeof anthropic.signature === "string" && anthropic.signature ? { signature: anthropic.signature } : {}),
+      ...(typeof anthropic.redactedData === "string" ? { redactedData: anthropic.redactedData } : {}),
+    }
   const google = record(part.metadata?.google)
   if (typeof google?.thoughtSignature === "string" && google.thoughtSignature)
     metadata.google = { thoughtSignature: google.thoughtSignature }

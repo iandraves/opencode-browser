@@ -141,6 +141,50 @@ describe("RuntimeStorage initialization", () => {
     expect(values.get("state")).toMatchObject({ version: 3, blobStore: "opfs" })
   })
 
+  test("deduplicates migrated blob references in first-seen order", async () => {
+    const events: string[] = []
+    const values = new Map<string, unknown>([
+      [
+        "state",
+        v2State({
+          files: [
+            { path: "a.txt", content: "A", updated: 1 },
+            { path: "b.txt", content: "B", updated: 1 },
+          ],
+          sessionBaselines: [
+            {
+              sessionID: "session",
+              files: [
+                { path: "a.txt", content: "A" },
+                { path: "c.txt", content: "C" },
+              ],
+            },
+          ],
+        }),
+      ],
+    ])
+    const memory = new MemoryBlobStore("opfs")
+    const store: BlobStore = {
+      backend: "opfs",
+      async put(ref, bytes, signal) {
+        events.push(`blob:${new TextDecoder().decode(bytes)}`)
+        await memory.put(ref, bytes, signal)
+      },
+      get: (ref) => memory.get(ref),
+      keys: () => memory.keys(),
+      delete: (hash) => memory.delete(hash),
+    }
+    const storage = new RuntimeStorage({
+      persistCredentials: false,
+      database: Promise.resolve(memoryDatabase(values, (key) => key === "state" && events.push("manifest"))),
+      blobStoreFactory: { select: async () => store, open: async () => store },
+    })
+
+    await storage.initialize()
+
+    expect(events).toEqual(["blob:A", "blob:B", "blob:C", "manifest"])
+  })
+
   test("preserves absent baselines separately from empty blobs during v2 migration", async () => {
     const values = new Map<string, unknown>([
       [
@@ -243,6 +287,30 @@ describe("RuntimeStorage initialization", () => {
     const storage = runtimeStorage(new Map([["state", state]]), corrupted, false)
 
     await expect(storage.initialize()).rejects.toThrow("SHA-256 mismatch")
+  })
+
+  test("bounds recorded blob hydration that never settles", async () => {
+    const bytes = new TextEncoder().encode("expected")
+    const ref = createBlobRef(bytes)
+    const store: BlobStore = {
+      backend: "opfs",
+      put: async () => {},
+      get: () => new Promise(() => {}),
+      keys: async () => [],
+      delete: async () => {},
+    }
+    const storage = new RuntimeStorage({
+      persistCredentials: false,
+      database: Promise.resolve(
+        memoryDatabase(
+          new Map([["state", { ...emptyState("opfs"), files: [{ path: "value.txt", blob: ref, updated: 1 }] }]]),
+        ),
+      ),
+      blobStoreFactory: { select: async () => store, open: async () => store },
+      blobOperationTimeoutMs: 10,
+    })
+
+    await expect(storage.initialize()).rejects.toThrow("Workspace blob opfs get timed out after 10ms")
   })
 
   test("removes orphan blobs after successful v3 hydration", async () => {
@@ -729,6 +797,119 @@ describe("RuntimeStorage persistence", () => {
     await expect(saving).rejects.toThrow("aborted")
     expect(storage.workspaceFile("cancelled.txt")).toBeUndefined()
     expect((values.get("state") as RuntimeState).files).toEqual([])
+  })
+
+  test("does not publish a manifest when a blob write is cancelled", async () => {
+    const values = new Map<string, unknown>()
+    let manifests = 0
+    let started = false
+    let aborted = false
+    const memory = new MemoryBlobStore("opfs")
+    const store: BlobStore = {
+      backend: "opfs",
+      put(_ref, _bytes, signal) {
+        started = true
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true
+              reject(new DOMException("The operation was aborted", "AbortError"))
+            },
+            { once: true },
+          )
+        })
+      },
+      get: (ref) => memory.get(ref),
+      keys: () => memory.keys(),
+      delete: (hash) => memory.delete(hash),
+    }
+    const storage = new RuntimeStorage({
+      persistCredentials: false,
+      database: Promise.resolve(memoryDatabase(values, (key) => key === "state" && (manifests += 1))),
+      blobStoreFactory: { select: async () => store, open: async () => store },
+    })
+    await storage.initialize()
+    const durableManifests = manifests
+    storage.writeWorkspaceFile("cancelled.txt", "content")
+    const controller = new AbortController()
+
+    const saving = storage.save(controller.signal)
+    await waitFor(() => started)
+    controller.abort()
+
+    await expect(saving).rejects.toMatchObject({ name: "AbortError" })
+    expect(aborted).toBe(true)
+    expect(manifests).toBe(durableManifests)
+    expect(storage.workspaceFile("cancelled.txt")).toBeUndefined()
+    expect((values.get("state") as RuntimeState).files).toEqual([])
+  })
+
+  test("does not publish a manifest when a blob write reaches its deadline", async () => {
+    const values = new Map<string, unknown>()
+    let manifests = 0
+    let finish = () => {}
+    let started = false
+    const memory = new MemoryBlobStore("opfs")
+    const store: BlobStore = {
+      backend: "opfs",
+      put() {
+        started = true
+        return new Promise<void>((resolve) => {
+          finish = resolve
+        })
+      },
+      get: (ref) => memory.get(ref),
+      keys: () => memory.keys(),
+      delete: (hash) => memory.delete(hash),
+    }
+    const storage = new RuntimeStorage({
+      persistCredentials: false,
+      database: Promise.resolve(memoryDatabase(values, (key) => key === "state" && (manifests += 1))),
+      blobStoreFactory: { select: async () => store, open: async () => store },
+      blobOperationTimeoutMs: 10,
+    })
+    await storage.initialize()
+    const durableManifests = manifests
+    storage.writeWorkspaceFile("stalled.txt", "content")
+
+    const saving = storage.save()
+    await waitFor(() => started)
+    await expect(saving).rejects.toThrow("Workspace blob opfs put timed out after 10ms")
+    expect(manifests).toBe(durableManifests)
+    expect(storage.workspaceFile("stalled.txt")).toBeUndefined()
+    expect((values.get("state") as RuntimeState).files).toEqual([])
+
+    finish()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(manifests).toBe(durableManifests)
+  })
+
+  test("bounds garbage collection without wedging later persistence", async () => {
+    const values = new Map<string, unknown>()
+    const memory = new MemoryBlobStore("opfs")
+    const store: BlobStore = {
+      backend: "opfs",
+      put: (ref, bytes, signal) => memory.put(ref, bytes, signal),
+      get: (ref, signal) => memory.get(ref, signal),
+      keys: () => new Promise(() => {}),
+      delete: (hash, signal) => memory.delete(hash, signal),
+    }
+    const storage = new RuntimeStorage({
+      persistCredentials: false,
+      database: Promise.resolve(memoryDatabase(values)),
+      blobStoreFactory: { select: async () => store, open: async () => store },
+      blobOperationTimeoutMs: 10,
+    })
+
+    await storage.initialize()
+    storage.writeWorkspaceFile("first.txt", "first")
+    await storage.save()
+    storage.writeWorkspaceFile("second.txt", "second")
+    await storage.save()
+
+    expect(storage.workspaceFiles().map((file) => file.path)).toEqual(["first.txt", "second.txt"])
+    expect((values.get("state") as RuntimeState).files.map((file) => file.path)).toEqual(["first.txt", "second.txt"])
   })
 
   test("does not let a later state save publish a cancelled workspace mutation", async () => {

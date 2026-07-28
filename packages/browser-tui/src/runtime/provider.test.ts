@@ -411,11 +411,124 @@ describe("provider tool calls", () => {
       "[DONE]",
     ])
     expect(compatible.events.slice(0, 4)).toEqual([
-      { type: "reasoning-start", id: "compatible-reasoning-0" },
+      {
+        type: "reasoning-start",
+        id: "compatible-reasoning-0",
+        metadata: { openaiCompatible: { field: "reasoning_content" } },
+      },
       { type: "reasoning-delta", id: "compatible-reasoning-0", delta: "Check files." },
-      { type: "reasoning-end", id: "compatible-reasoning-0" },
+      {
+        type: "reasoning-end",
+        id: "compatible-reasoning-0",
+        metadata: { openaiCompatible: { field: "reasoning_content" } },
+      },
       { type: "text", delta: "Done." },
     ])
+  })
+
+  test("preserves Anthropic redacted thinking for continuation without leaking it to other providers", async () => {
+    const messages: ProviderRequest["messages"] = [
+      { role: "user", content: "Prior question" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [],
+        reasoning: [
+          { text: "anthropic-private", metadata: { anthropic: { signature: "signed" } } },
+          { text: "", metadata: { anthropic: { redactedData: "opaque-prior" } } },
+        ],
+      },
+    ]
+    const anthropic = await providerEvents(
+      "anthropic",
+      [
+        {
+          type: "content_block_start",
+          index: 0,
+          content_block: { type: "redacted_thinking", data: "opaque-current" },
+        },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn" } },
+      ],
+      { messages },
+    )
+
+    expect(anthropic.events.slice(0, 2)).toEqual([
+      {
+        type: "reasoning-start",
+        id: "anthropic-reasoning-0",
+        metadata: { anthropic: { redactedData: "opaque-current" } },
+      },
+      {
+        type: "reasoning-end",
+        id: "anthropic-reasoning-0",
+        metadata: { anthropic: { redactedData: "opaque-current" } },
+      },
+    ])
+    expect(anthropic.body.messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "Prior question" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "anthropic-private", signature: "signed" },
+          { type: "redacted_thinking", data: "opaque-prior" },
+        ],
+      },
+    ])
+
+    const openai = await providerEvents("openai", [{ type: "response.completed", response: {} }], { messages })
+    const google = await providerEvents(
+      "google",
+      [{ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Done." }] } }] }],
+      { messages },
+    )
+    const compatible = await providerEvents("openai-compatible", [
+      { choices: [{ delta: { content: "Done." }, finish_reason: "stop" }] },
+    ], { messages })
+    expect(openai.body.input).toEqual([{ role: "user", content: "Prior question" }])
+    expect(google.body.contents).toEqual([{ role: "user", parts: [{ text: "Prior question" }] }])
+    expect(compatible.body.messages).toEqual([
+      { role: "system", content: "Test system context" },
+      { role: "user", content: "Prior question" },
+    ])
+    expect(JSON.stringify([openai.body, google.body, compatible.body])).not.toContain("anthropic-private")
+    expect(JSON.stringify([openai.body, google.body, compatible.body])).not.toContain("opaque-prior")
+  })
+
+  test("serializes only destination-native reasoning history", async () => {
+    const reasoning: NonNullable<Extract<ProviderRequest["messages"][number], { role: "assistant" }>["reasoning"]> = [
+      { text: "openai-private", metadata: { openai: { itemID: "reason-1", encryptedContent: "encrypted" } } },
+      { text: "google-private", metadata: { google: { thoughtSignature: "google-signature" } } },
+      {
+        text: "compatible-private",
+        metadata: { openaiCompatible: { field: "reasoning_content" } },
+      },
+    ]
+    const messages: ProviderRequest["messages"] = [
+      { role: "user", content: "Prior question" },
+      { role: "assistant", content: "", toolCalls: [], reasoning },
+    ]
+    const openai = await providerEvents("openai", [{ type: "response.completed", response: {} }], { messages })
+    const google = await providerEvents(
+      "google",
+      [{ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Done." }] } }] }],
+      { messages },
+    )
+    const compatible = await providerEvents(
+      "openai-compatible",
+      [{ choices: [{ delta: { content: "Done." }, finish_reason: "stop" }] }],
+      { messages },
+    )
+
+    expect(JSON.stringify(openai.body.input)).toContain("openai-private")
+    expect(JSON.stringify(openai.body.input)).not.toContain("google-private")
+    expect(JSON.stringify(openai.body.input)).not.toContain("compatible-private")
+    expect(JSON.stringify(google.body.contents)).toContain("google-private")
+    expect(JSON.stringify(google.body.contents)).not.toContain("openai-private")
+    expect(JSON.stringify(google.body.contents)).not.toContain("compatible-private")
+    expect(JSON.stringify(compatible.body.messages)).toContain("compatible-private")
+    expect(JSON.stringify(compatible.body.messages)).not.toContain("openai-private")
+    expect(JSON.stringify(compatible.body.messages)).not.toContain("google-private")
   })
 
   test("merges validated reasoning variants into native request bodies", async () => {
@@ -539,6 +652,30 @@ describe("provider transport failures", () => {
     expect(await run(401).catch((value: unknown) => value)).toMatchObject({ status: 401, isRetryable: false })
   })
 
+  test("bounds readable HTTP failure bodies and cancels the remainder", async () => {
+    let cancelled = false
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("x".repeat(5000)))
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const run = async () => {
+      for await (const _event of streamProvider(
+        request(async () => Promise.resolve(new Response(stream, { status: 429 }))),
+      )) {
+        // no events expected
+      }
+    }
+
+    const error = await run().catch((value: unknown) => value)
+    expect(error).toBeInstanceOf(ProviderHTTPError)
+    expect(error).toMatchObject({ status: 429, responseBody: "x".repeat(4096) })
+    expect(cancelled).toBe(true)
+  })
+
   test("distinguishes interrupted streams from request failures", async () => {
     let reads = 0
     const stream = new ReadableStream({
@@ -568,16 +705,76 @@ describe("provider transport failures", () => {
     expect(events).toEqual([{ type: "text", delta: "Hi" }])
   })
 
+  test("bounds aggregate provider bytes and cancels the unread stream", async () => {
+    let reads = 0
+    let cancelled = false
+    const chunk = new TextEncoder().encode(`:${"x".repeat(1024 * 1024)}\n\n`)
+    const stream = new ReadableStream({
+      pull(controller) {
+        reads += 1
+        controller.enqueue(chunk)
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const run = async () => {
+      for await (const _event of streamProvider(
+        request(async () => Promise.resolve(new Response(stream, { headers: { "content-type": "text/event-stream" } }))),
+      )) {
+        // no events expected
+      }
+    }
+
+    await expect(run()).rejects.toThrow("Provider response exceeded the 16 MiB browser limit")
+    expect(reads).toBe(17)
+    expect(cancelled).toBe(true)
+  })
+
+  test("cancels unread provider bytes after a terminal event", async () => {
+    let cancelled = false
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","response":{}}\n\n'))
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const events: ProviderEvent[] = []
+    for await (const event of streamProvider(
+      request(async () => Promise.resolve(new Response(stream, { headers: { "content-type": "text/event-stream" } }))),
+    ))
+      events.push(event)
+
+    expect(events).toEqual([{ type: "finish", reason: "stop" }])
+    expect(cancelled).toBe(true)
+  })
+
   test("rejects non-stream success responses", async () => {
+    let cancelled = false
     const run = async () => {
       for await (const _event of streamProvider(
         request(async () =>
-          Promise.resolve(new Response("<html>blocked</html>", { headers: { "content-type": "text/html" } })),
+          Promise.resolve(
+            new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode("<html>blocked</html>"))
+                },
+                cancel() {
+                  cancelled = true
+                },
+              }),
+              { headers: { "content-type": "text/html" } },
+            ),
+          ),
         ),
       )) {
         // no events expected
       }
     }
     await expect(run()).rejects.toThrow("unsupported content type: text/html")
+    expect(cancelled).toBe(true)
   })
 })

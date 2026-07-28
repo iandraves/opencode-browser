@@ -67,6 +67,7 @@ type RuntimeStorageOptions = {
   persistCredentials?: boolean
   database?: Promise<IDBDatabase>
   blobStoreFactory?: BlobStoreFactory
+  blobOperationTimeoutMs?: number
   transactionTimeoutMs?: number
 }
 
@@ -80,6 +81,8 @@ const databaseName = "opencode-browser-runtime"
 const objectStoreName = "runtime"
 const stateKey = "state"
 const vaultKey = "vault-key"
+const blobAbortCleanupMs = 250
+const blobOperationTimeoutMs = 10_000
 const transactionTimeoutMs = 10_000
 const maxFileBytes = 2 * 1024 * 1024
 const maxWorkspaceBytes = 50 * 1024 * 1024
@@ -124,7 +127,11 @@ export class RuntimeStorage {
 
   constructor(private options: RuntimeStorageOptions = {}) {
     this.database = options.database ?? openDatabase()
-    this.blobStoreFactory = options.blobStoreFactory ?? createBrowserBlobStoreFactory(this.database, objectStoreName)
+    this.blobStoreFactory =
+      options.blobStoreFactory ??
+      createBrowserBlobStoreFactory(this.database, objectStoreName, {
+        operationTimeoutMs: options.blobOperationTimeoutMs ?? blobOperationTimeoutMs,
+      })
   }
 
   async initialize() {
@@ -142,7 +149,11 @@ export class RuntimeStorage {
         throw new Error(
           `Recorded workspace blob backend reopened as ${this.blobStore.backend}, expected ${durable.blobStore}`,
         )
-      this.cache = await hydrateBlobCache(durable, this.blobStore)
+      this.cache = await hydrateBlobCache(
+        durable,
+        this.blobStore,
+        this.options.blobOperationTimeoutMs ?? blobOperationTimeoutMs,
+      )
       strippedCredentials = this.options.persistCredentials === false && durable.credentials.length > 0
       this.state =
         this.options.persistCredentials === false ? { ...durable, credentials: [] } : structuredClone(durable)
@@ -151,8 +162,13 @@ export class RuntimeStorage {
         manifest: structuredClone(durable),
         cache: cacheForState(this.cache, durable),
       }
-      await garbageCollect(this.blobStore, durable).catch(() => {})
-      if (durable.blobStore === "opfs") await probeBlobStore(this.blobStore)
+      await garbageCollect(
+        this.blobStore,
+        durable,
+        this.options.blobOperationTimeoutMs ?? blobOperationTimeoutMs,
+      ).catch(() => {})
+      if (durable.blobStore === "opfs")
+        await probeBlobStore(this.blobStore, this.options.blobOperationTimeoutMs ?? blobOperationTimeoutMs)
     } else {
       this.blobStore = await this.blobStoreFactory.select()
       const migrated = migrateRuntimeState(
@@ -161,10 +177,23 @@ export class RuntimeStorage {
         this.blobStore.backend,
         this.options.persistCredentials !== false,
       )
-      await putReferencedBlobs(migrated.state, migrated.cache, this.blobStore)
-      const hydrated = await hydrateBlobCache(migrated.state, this.blobStore)
+      await putReferencedBlobs(
+        migrated.state,
+        migrated.cache,
+        this.blobStore,
+        this.options.blobOperationTimeoutMs ?? blobOperationTimeoutMs,
+      )
+      const hydrated = await hydrateBlobCache(
+        migrated.state,
+        this.blobStore,
+        this.options.blobOperationTimeoutMs ?? blobOperationTimeoutMs,
+      )
       await this.put(stateKey, migrated.state)
-      await garbageCollect(this.blobStore, migrated.state).catch(() => {})
+      await garbageCollect(
+        this.blobStore,
+        migrated.state,
+        this.options.blobOperationTimeoutMs ?? blobOperationTimeoutMs,
+      ).catch(() => {})
       this.state = migrated.state
       this.cache = hydrated
       this.checkpoint = {
@@ -584,14 +613,25 @@ export class RuntimeStorage {
     const cache = new Map(this.cache)
     const checkpointCache = cacheForState(cache, manifest)
     assertNotAborted(signal)
-    await putReferencedBlobs(manifest, cache, this.blobStore, referencedHashes(this.checkpoint.manifest), signal)
+    await putReferencedBlobs(
+      manifest,
+      cache,
+      this.blobStore,
+      this.options.blobOperationTimeoutMs ?? blobOperationTimeoutMs,
+      referencedHashes(this.checkpoint.manifest),
+      signal,
+    )
     await this.put(stateKey, manifest, signal)
     this.checkpoint = {
       state,
       manifest,
       cache: checkpointCache,
     }
-    await garbageCollect(this.blobStore, manifest).catch(() => {})
+    await garbageCollect(
+      this.blobStore,
+      manifest,
+      this.options.blobOperationTimeoutMs ?? blobOperationTimeoutMs,
+    ).catch(() => {})
     this.pruneLiveCache()
   }
 
@@ -956,11 +996,11 @@ function runtimeCommon(input: Record<string, unknown>, source: string, strict: b
   return { sessions, messages, credentials, modelDefaults, selectedModel }
 }
 
-async function hydrateBlobCache(state: RuntimeState, store: BlobStore) {
+async function hydrateBlobCache(state: RuntimeState, store: BlobStore, timeoutMs: number) {
   const cache = new Map<string, Uint8Array>()
   for (const ref of referencedBlobs(state)) {
     if (cache.has(ref.sha256)) continue
-    const bytes = await store.get(ref)
+    const bytes = await blobOperation(store, "get", timeoutMs, (signal) => store.get(ref, signal))
     verifyBlob(ref, bytes)
     cache.set(ref.sha256, bytes.slice())
   }
@@ -971,6 +1011,7 @@ async function putReferencedBlobs(
   state: RuntimeState,
   cache: ReadonlyMap<string, Uint8Array>,
   store: BlobStore,
+  timeoutMs: number,
   durable = new Set<string>(),
   signal?: AbortSignal,
 ) {
@@ -980,15 +1021,72 @@ async function putReferencedBlobs(
     if (!bytes) throw new Error(`Workspace blob is not available for persistence: ${ref.sha256}`)
     verifyBlob(ref, bytes)
     assertNotAborted(signal)
-    await store.put(ref, bytes)
+    await blobOperation(store, "put", timeoutMs, (operationSignal) => store.put(ref, bytes, operationSignal), signal)
     durable.add(ref.sha256)
   }
   assertNotAborted(signal)
 }
 
-async function garbageCollect(store: BlobStore, state: RuntimeState) {
+async function garbageCollect(store: BlobStore, state: RuntimeState, timeoutMs: number) {
   const retained = referencedHashes(state)
-  for (const hash of await store.keys()) if (!retained.has(hash)) await store.delete(hash)
+  const keys = await blobOperation(store, "keys", timeoutMs, (signal) => store.keys(signal))
+  for (const hash of keys)
+    if (!retained.has(hash))
+      await blobOperation(store, "delete", timeoutMs, (signal) => store.delete(hash, signal))
+}
+
+async function blobOperation<T>(
+  store: BlobStore,
+  name: "get" | "put" | "keys" | "delete",
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+) {
+  assertNotAborted(signal)
+  const controller = new AbortController()
+  let interruption: Error | undefined
+  let interrupt = () => {}
+  const interrupted = new Promise<void>((resolve) => {
+    interrupt = resolve
+  })
+  const abort = () => {
+    if (interruption) return
+    interruption = new DOMException("The operation was aborted", "AbortError")
+    controller.abort()
+    interrupt()
+  }
+  const timeout = setTimeout(() => {
+    if (interruption) return
+    interruption = new Error(`Workspace blob ${store.backend} ${name} timed out after ${timeoutMs}ms`)
+    controller.abort()
+    interrupt()
+  }, timeoutMs)
+  signal?.addEventListener("abort", abort, { once: true })
+  if (signal?.aborted) abort()
+  const operation = run(controller.signal).then(
+    (value) => ({ status: "complete" as const, value }),
+    (error: unknown) => ({ status: "error" as const, error }),
+  )
+  try {
+    const outcome = await Promise.race([
+      operation,
+      interrupted.then(() => ({ status: "interrupted" as const })),
+    ])
+    if (outcome.status === "complete" && !interruption) return outcome.value
+    if (outcome.status === "error" && !interruption) throw outcome.error
+    let cleanup: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      operation,
+      new Promise<void>((resolve) => {
+        cleanup = setTimeout(resolve, blobAbortCleanupMs)
+      }),
+    ])
+    if (cleanup) clearTimeout(cleanup)
+    throw interruption ?? new Error(`Workspace blob ${store.backend} ${name} was interrupted`)
+  } finally {
+    clearTimeout(timeout)
+    signal?.removeEventListener("abort", abort)
+  }
 }
 
 function cacheForState(cache: ReadonlyMap<string, Uint8Array>, state: RuntimeState) {
@@ -1002,11 +1100,16 @@ function cacheForState(cache: ReadonlyMap<string, Uint8Array>, state: RuntimeSta
 }
 
 function referencedBlobs(state: RuntimeState) {
+  const seen = new Set<string>()
   const values = [
     ...state.files.map((file) => file.blob),
     ...state.sessionBaselines.flatMap((baseline) => baseline.files.flatMap((file) => (file.blob ? [file.blob] : []))),
   ]
-  return values.filter((ref, index) => values.findIndex((item) => item.sha256 === ref.sha256) === index)
+  return values.filter((ref) => {
+    if (seen.has(ref.sha256)) return false
+    seen.add(ref.sha256)
+    return true
+  })
 }
 
 function referencedHashes(state: RuntimeState) {

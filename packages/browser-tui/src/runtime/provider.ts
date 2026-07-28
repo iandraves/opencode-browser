@@ -7,7 +7,7 @@ export type ProviderToolCall = {
 
 export type ProviderReasoningMetadata = {
   openai?: { itemID: string; encryptedContent?: string | null }
-  anthropic?: { signature: string }
+  anthropic?: { signature?: string; redactedData?: string }
   google?: { thoughtSignature: string }
   openaiCompatible?: {
     field: "reasoning" | "reasoning_content" | "reasoning_details"
@@ -100,6 +100,8 @@ const endpoints = {
   openai: "https://api.openai.com/v1/responses",
   anthropic: "https://api.anthropic.com/v1/messages",
 } as const
+
+const maxProviderResponseBytes = 16 * 1024 * 1024
 
 class ProviderReasoningLifecycle {
   private active = new Map<string, ProviderReasoningMetadata | undefined>()
@@ -416,6 +418,12 @@ async function* streamAnthropic(input: ProviderRequest): AsyncGenerator<Provider
         if (detail.signature) lifecycle.update(detail.id, { anthropic: { signature: detail.signature } })
         if (typeof block.thinking === "string" && block.thinking)
           for (const output of lifecycle.delta(detail.id, block.thinking)) yield output
+      }
+      if (block?.type === "redacted_thinking" && typeof block.data === "string") {
+        const detail = { id: `anthropic-reasoning-${value.index}`, signature: "" }
+        thinking.set(value.index, detail)
+        for (const output of lifecycle.endAll(detail.id)) yield output
+        for (const output of lifecycle.start(detail.id, { anthropic: { redactedData: block.data } })) yield output
       }
       if (block?.type === "text" && typeof block.text === "string" && block.text) {
         for (const output of lifecycle.endAll()) yield output
@@ -749,21 +757,25 @@ function openAIResponsesMessages(messages: ProviderMessage[]): Record<string, un
 }
 
 function openAIChatMessages(messages: ProviderMessage[]) {
-  return messages.map((message) => {
+  return messages.flatMap<Record<string, unknown>>((message) => {
     if (message.role === "user") return { role: "user", content: message.content }
     if (message.role === "tool") return { role: "tool", tool_call_id: message.callID, content: message.content }
-    return {
-      role: "assistant",
-      content: message.content || null,
-      ...openAICompatibleReasoningFields(message.reasoning ?? []),
-      tool_calls: message.toolCalls.length
-        ? message.toolCalls.map((call) => ({
-            id: call.id,
-            type: "function",
-            function: { name: call.name, arguments: JSON.stringify(call.input) },
-          }))
-        : undefined,
-    }
+    const reasoning = openAICompatibleReasoningFields(message.reasoning ?? [])
+    if (!message.content && !message.toolCalls.length && !Object.keys(reasoning).length) return []
+    return [
+      {
+        role: "assistant",
+        content: message.content || null,
+        ...reasoning,
+        tool_calls: message.toolCalls.length
+          ? message.toolCalls.map((call) => ({
+              id: call.id,
+              type: "function",
+              function: { name: call.name, arguments: JSON.stringify(call.input) },
+            }))
+          : undefined,
+      },
+    ]
   })
 }
 
@@ -772,6 +784,7 @@ function openAICompatibleReasoningFields(reasoning: ProviderReasoning[]) {
   const reasoningDetails: unknown[] = []
   reasoning.forEach((part) => {
     const compatible = part.metadata?.openaiCompatible
+    if (!compatible) return
     if (compatible?.field === "reasoning_details" && compatible.reasoningDetails?.length) {
       reasoningDetails.push(...compatible.reasoningDetails)
       return
@@ -806,8 +819,11 @@ function anthropicMessages(messages: ProviderMessage[]) {
               },
             ]
           : [
-              ...(message.reasoning ?? []).flatMap((reasoning) => {
-                const signature = reasoning.metadata?.anthropic?.signature
+              ...(message.reasoning ?? []).flatMap<Record<string, unknown>>((reasoning) => {
+                const anthropic = reasoning.metadata?.anthropic
+                if (typeof anthropic?.redactedData === "string")
+                  return [{ type: "redacted_thinking", data: anthropic.redactedData }]
+                const signature = anthropic?.signature
                 if (!signature) return []
                 return [{ type: "thinking", thinking: reasoning.text, signature }]
               }),
@@ -820,6 +836,7 @@ function anthropicMessages(messages: ProviderMessage[]) {
               })),
             ]
     const previous = result.at(-1)
+    if (!content.length) return
     if (previous?.role === role) {
       previous.content.push(...content)
       return
@@ -839,13 +856,15 @@ function geminiMessages(messages: ProviderMessage[]) {
         : message.role === "tool"
           ? [{ functionResponse: { name: message.name, response: { name: message.name, content: message.content } } }]
           : [
-              ...(message.reasoning ?? []).map((reasoning) => ({
-                text: reasoning.text,
-                thought: true,
-                ...(reasoning.metadata?.google?.thoughtSignature
-                  ? { thoughtSignature: reasoning.metadata.google.thoughtSignature }
-                  : {}),
-              })),
+              ...(message.reasoning ?? [])
+                .filter((reasoning) => reasoning.metadata?.google)
+                .map((reasoning) => ({
+                  text: reasoning.text,
+                  thought: true,
+                  ...(reasoning.metadata?.google?.thoughtSignature
+                    ? { thoughtSignature: reasoning.metadata.google.thoughtSignature }
+                    : {}),
+                })),
               ...(message.content ? [{ text: message.content }] : []),
               ...message.toolCalls.map((call) => ({
                 functionCall: { name: call.name, args: call.input },
@@ -853,6 +872,7 @@ function geminiMessages(messages: ProviderMessage[]) {
               })),
             ]
     const previous = result.at(-1)
+    if (!parts.length) return
     if (previous?.role === role) {
       previous.parts.push(...parts)
       return
@@ -977,7 +997,6 @@ function openAICompatibleReasoningMetadata(input: {
   field: "reasoning" | "reasoning_content" | "reasoning_details"
   reasoningDetails: unknown[]
 }): ProviderReasoningMetadata | undefined {
-  if (input.field === "reasoning_content") return
   return {
     openaiCompatible: {
       field: input.field,
@@ -1067,12 +1086,46 @@ async function providerFetch(
   })
   if (response.ok) {
     const contentType = response.headers.get("content-type")?.toLowerCase() ?? ""
-    if (!contentType.startsWith("text/event-stream"))
+    if (!contentType.startsWith("text/event-stream")) {
+      void response.body?.cancel().catch(() => undefined)
       throw new Error(`Provider returned an unsupported content type: ${contentType || "missing"}`)
+    }
     return response
   }
-  const detail = (await response.text().catch(() => "")).slice(0, 4096)
+  const detail = await providerErrorPreview(response).catch(() => "")
   throw new ProviderHTTPError(providerID, response.status, detail, Object.fromEntries(response.headers.entries()))
+}
+
+async function providerErrorPreview(response: Response) {
+  if (!response.body) return ""
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let complete = false
+  try {
+    while (total < 4096) {
+      const result = await reader.read()
+      if (result.done) {
+        complete = true
+        break
+      }
+      const remaining = 4096 - total
+      const chunk = result.value.subarray(0, remaining)
+      chunks.push(chunk)
+      total += chunk.byteLength
+      if (result.value.byteLength > remaining) break
+    }
+  } finally {
+    if (!complete) void reader.cancel().catch(() => undefined)
+    reader.releaseLock()
+  }
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  chunks.forEach((chunk) => {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  })
+  return new TextDecoder().decode(bytes)
 }
 
 async function* serverSentEvents(response: Response, providerID: string): AsyncGenerator<ServerSentEvent> {
@@ -1080,12 +1133,17 @@ async function* serverSentEvents(response: Response, providerID: string): AsyncG
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ""
+  let total = 0
+  let complete = false
 
   try {
     while (true) {
       const result = await reader.read().catch((error) => {
         throw new ProviderTransportError(providerID, "stream", error instanceof Error ? error.message : String(error))
       })
+      total += result.value?.byteLength ?? 0
+      if (total > maxProviderResponseBytes)
+        throw new Error("Provider response exceeded the 16 MiB browser limit")
       buffer += decoder.decode(result.value, { stream: !result.done })
       if (buffer.length > 2 * 1024 * 1024) throw new Error("Provider event exceeded the 2 MiB browser limit")
 
@@ -1097,11 +1155,15 @@ async function* serverSentEvents(response: Response, providerID: string): AsyncG
         const event = parseEvent(block)
         if (event) yield event
       }
-      if (result.done) break
+      if (result.done) {
+        complete = true
+        break
+      }
     }
     const event = parseEvent(buffer)
     if (event) yield event
   } finally {
+    if (!complete) void reader.cancel().catch(() => undefined)
     reader.releaseLock()
   }
 }

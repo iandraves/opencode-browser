@@ -7,16 +7,18 @@ export type BlobRef = {
 
 export type BlobStore = {
   readonly backend: BlobStoreBackend
-  put(ref: BlobRef, bytes: Uint8Array): Promise<void>
-  get(ref: BlobRef): Promise<Uint8Array>
-  keys(): Promise<string[]>
-  delete(sha256: string): Promise<void>
+  put(ref: BlobRef, bytes: Uint8Array, signal?: AbortSignal): Promise<void>
+  get(ref: BlobRef, signal?: AbortSignal): Promise<Uint8Array>
+  keys(signal?: AbortSignal): Promise<string[]>
+  delete(sha256: string, signal?: AbortSignal): Promise<void>
 }
 
 export type BlobStoreFactory = {
   select(): Promise<BlobStore>
   open(backend: BlobStoreBackend): Promise<BlobStore>
 }
+
+const blobProbeTimeoutMs = 10_000
 
 type IterableFileSystemDirectoryHandle = FileSystemDirectoryHandle & {
   entries(): AsyncIterableIterator<[string, FileSystemHandle]>
@@ -47,20 +49,30 @@ export function verifyBlob(ref: BlobRef, bytes: Uint8Array) {
     throw new Error(`Workspace blob SHA-256 mismatch: expected ${ref.sha256}, received ${actual}`)
 }
 
-export async function probeBlobStore(store: BlobStore) {
+export async function probeBlobStore(store: BlobStore, timeoutMs = blobProbeTimeoutMs) {
   const bytes = new TextEncoder().encode(`opencode-browser-blob-probe:${crypto.randomUUID()}`)
   const ref = createBlobRef(bytes)
+  const controller = new AbortController()
+  let timedOut = false
+  const timeout = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
   try {
-    await store.put(ref, bytes)
-    verifyBlob(ref, await store.get(ref))
-    if (!(await store.keys()).includes(ref.sha256)) throw new Error("The probe blob was not returned by enumeration")
-    await store.delete(ref.sha256)
-    if ((await store.keys()).includes(ref.sha256)) throw new Error("The probe blob could not be deleted")
+    await abortable(store.put(ref, bytes, controller.signal), controller.signal)
+    verifyBlob(ref, await abortable(store.get(ref, controller.signal), controller.signal))
+    if (!(await abortable(store.keys(controller.signal), controller.signal)).includes(ref.sha256))
+      throw new Error("The probe blob was not returned by enumeration")
+    await abortable(store.delete(ref.sha256, controller.signal), controller.signal)
+    if ((await abortable(store.keys(controller.signal), controller.signal)).includes(ref.sha256))
+      throw new Error("The probe blob could not be deleted")
   } catch (error) {
-    await store.delete(ref.sha256).catch(() => {})
+    void store.delete(ref.sha256).catch(() => undefined)
     throw new BlobStoreCapabilityError(`Workspace blob storage capability probe failed for ${store.backend}`, {
-      cause: error,
+      cause: timedOut ? new Error(`Workspace blob ${store.backend} probe timed out after ${timeoutMs}ms`) : error,
     })
+  } finally {
+    clearTimeout(timeout)
   }
 }
 
@@ -74,24 +86,28 @@ export class MemoryBlobStore implements BlobStore {
     values.forEach((bytes, hash) => this.values.set(hash, bytes.slice()))
   }
 
-  async put(ref: BlobRef, bytes: Uint8Array) {
+  async put(ref: BlobRef, bytes: Uint8Array, signal?: AbortSignal) {
+    assertNotAborted(signal)
     verifyBlob(ref, bytes)
     const existing = this.values.get(ref.sha256)
     if (existing && equalBytes(existing, bytes)) return
     this.values.set(ref.sha256, bytes.slice())
   }
 
-  async get(ref: BlobRef) {
+  async get(ref: BlobRef, signal?: AbortSignal) {
+    assertNotAborted(signal)
     const bytes = this.values.get(ref.sha256)
     if (!bytes) throw new BlobNotFoundError(ref.sha256)
     return bytes.slice()
   }
 
-  async keys() {
+  async keys(signal?: AbortSignal) {
+    assertNotAborted(signal)
     return [...this.values.keys()]
   }
 
-  async delete(hash: string) {
+  async delete(hash: string, signal?: AbortSignal) {
+    assertNotAborted(signal)
     this.values.delete(hash)
   }
 
@@ -115,7 +131,7 @@ export function createMemoryBlobStoreFactory(store = new MemoryBlobStore()): Blo
 export function createBrowserBlobStoreFactory(
   database: Promise<IDBDatabase>,
   objectStoreName: string,
-  options: { openOPFS?: () => Promise<BlobStore> } = {},
+  options: { openOPFS?: () => Promise<BlobStore>; operationTimeoutMs?: number } = {},
 ): BlobStoreFactory {
   const indexeddb = () => new IndexedDBBlobStore(database, objectStoreName)
   const browserOPFS = async () => {
@@ -132,11 +148,31 @@ export function createBrowserBlobStoreFactory(
     }
   }
   const opfs = options.openOPFS ?? browserOPFS
+  const openOPFS = async () => {
+    const controller = new AbortController()
+    let timedOut = false
+    const timeoutMs = options.operationTimeoutMs ?? blobProbeTimeoutMs
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    try {
+      return await abortable(opfs(), controller.signal)
+    } catch (error) {
+      if (timedOut)
+        throw new BlobStoreCapabilityError(`Workspace blob OPFS open timed out after ${timeoutMs}ms`, {
+          cause: error,
+        })
+      throw error
+    } finally {
+      clearTimeout(timeout)
+    }
+  }
   return {
     async select() {
       try {
-        const store = await opfs()
-        await probeBlobStore(store)
+        const store = await openOPFS()
+        await probeBlobStore(store, options.operationTimeoutMs)
         return store
       } catch (error) {
         if (error instanceof OPFSUnavailableError || error instanceof BlobStoreCapabilityError || opfsUnavailable(error))
@@ -146,7 +182,7 @@ export function createBrowserBlobStoreFactory(
     },
     async open(backend) {
       if (backend === "indexeddb") return indexeddb()
-      return opfs()
+      return openOPFS()
     },
   }
 }
@@ -161,51 +197,91 @@ class BlobStoreCapabilityError extends Error {
 
 class OPFSBlobStore implements BlobStore {
   readonly backend = "opfs" as const
+  private deleting = new Map<string, Promise<void>>()
 
   constructor(private directory: FileSystemDirectoryHandle) {}
 
-  async put(ref: BlobRef, bytes: Uint8Array) {
+  async put(ref: BlobRef, bytes: Uint8Array, signal?: AbortSignal) {
+    assertNotAborted(signal)
+    const deleting = this.deleting.get(ref.sha256)
+    if (deleting) await abortable(deleting, signal)
     verifyBlob(ref, bytes)
-    const existing = await this.get(ref).catch((error: unknown) => {
+    const existing = await abortable(this.get(ref, signal), signal).catch((error: unknown) => {
       if (error instanceof BlobNotFoundError) return
       throw error
     })
+    assertNotAborted(signal)
     if (existing) {
       try {
         verifyBlob(ref, existing)
         if (equalBytes(existing, bytes)) return
       } catch {}
     }
-    const file = await this.directory.getFileHandle(ref.sha256, { create: true })
-    const writable = await file.createWritable()
-    await writable.write(bytes.slice().buffer)
-    await writable.close()
-    verifyBlob(ref, await this.get(ref))
+    const file = await abortable(this.directory.getFileHandle(ref.sha256, { create: true }), signal)
+    const creating = file.createWritable()
+    const writable = await abortable(creating, signal).catch((error: unknown) => {
+      if (signal?.aborted) void creating.then((stream) => stream.abort()).catch(() => undefined)
+      throw error
+    })
+    let aborting: Promise<void> | undefined
+    const abort = () => {
+      aborting ??= writable.abort().catch(() => undefined)
+    }
+    signal?.addEventListener("abort", abort, { once: true })
+    try {
+      assertNotAborted(signal)
+      await abortable(writable.write(bytes.slice().buffer), signal)
+      await abortable(writable.close(), signal)
+    } catch (error) {
+      abort()
+      await aborting
+      throw error
+    } finally {
+      signal?.removeEventListener("abort", abort)
+    }
+    verifyBlob(ref, await abortable(this.get(ref, signal), signal))
   }
 
-  async get(ref: BlobRef) {
+  async get(ref: BlobRef, signal?: AbortSignal) {
+    assertNotAborted(signal)
+    const deleting = this.deleting.get(ref.sha256)
+    if (deleting) await abortable(deleting, signal)
     try {
-      const handle = await this.directory.getFileHandle(ref.sha256)
-      return new Uint8Array(await (await handle.getFile()).arrayBuffer())
+      const handle = await abortable(this.directory.getFileHandle(ref.sha256), signal)
+      const file = await abortable(handle.getFile(), signal)
+      return new Uint8Array(await abortable(file.arrayBuffer(), signal))
     } catch (error) {
       if (error instanceof DOMException && error.name === "NotFoundError") throw new BlobNotFoundError(ref.sha256)
       throw error
     }
   }
 
-  async keys() {
+  async keys(signal?: AbortSignal) {
+    assertNotAborted(signal)
     const values: string[] = []
-    for await (const [name, handle] of (this.directory as IterableFileSystemDirectoryHandle).entries())
+    const entries = (this.directory as IterableFileSystemDirectoryHandle).entries()
+    while (true) {
+      const next = await abortable(entries.next(), signal)
+      if (next.done) break
+      const [name, handle] = next.value
       if (handle.kind === "file") values.push(name)
+    }
     return values
   }
 
-  async delete(hash: string) {
-    try {
-      await this.directory.removeEntry(hash)
-    } catch (error) {
+  async delete(hash: string, signal?: AbortSignal) {
+    assertNotAborted(signal)
+    const existing = this.deleting.get(hash)
+    if (existing) return abortable(existing, signal)
+    const operation = this.directory.removeEntry(hash).catch((error: unknown) => {
       if (!(error instanceof DOMException) || error.name !== "NotFoundError") throw error
-    }
+    })
+    this.deleting.set(hash, operation)
+    void operation.then(
+      () => this.deleting.get(hash) === operation && this.deleting.delete(hash),
+      () => this.deleting.get(hash) === operation && this.deleting.delete(hash),
+    )
+    await abortable(operation, signal)
   }
 }
 
@@ -218,54 +294,60 @@ class IndexedDBBlobStore implements BlobStore {
     private objectStoreName: string,
   ) {}
 
-  async put(ref: BlobRef, bytes: Uint8Array) {
+  async put(ref: BlobRef, bytes: Uint8Array, signal?: AbortSignal) {
+    assertNotAborted(signal)
     verifyBlob(ref, bytes)
-    const existing = await this.get(ref).catch((error: unknown) => {
+    const existing = await abortable(this.get(ref, signal), signal).catch((error: unknown) => {
       if (error instanceof BlobNotFoundError) return
       throw error
     })
+    assertNotAborted(signal)
     if (existing) {
       try {
         verifyBlob(ref, existing)
         if (equalBytes(existing, bytes)) return
       } catch {}
     }
-    const database = await this.database
+    const database = await abortable(this.database, signal)
+    assertNotAborted(signal)
     const transaction = database.transaction(this.objectStoreName, "readwrite", { durability: "strict" })
-    await Promise.all([
-      idbRequest(transaction.objectStore(this.objectStoreName).put(bytes.slice(), this.key(ref.sha256))),
-      transactionCompletion(transaction),
-    ])
+    await idbTransaction(
+      transaction,
+      transaction.objectStore(this.objectStoreName).put(bytes.slice(), this.key(ref.sha256)),
+      signal,
+    )
   }
 
-  async get(ref: BlobRef) {
-    const database = await this.database
+  async get(ref: BlobRef, signal?: AbortSignal) {
+    const database = await abortable(this.database, signal)
+    assertNotAborted(signal)
     const value = await idbRequest<unknown>(
       database.transaction(this.objectStoreName).objectStore(this.objectStoreName).get(this.key(ref.sha256)),
     )
+    assertNotAborted(signal)
     if (value === undefined) throw new BlobNotFoundError(ref.sha256)
     if (value instanceof Uint8Array) return value.slice()
     if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0))
     throw new Error(`Workspace blob has an invalid IndexedDB value: ${ref.sha256}`)
   }
 
-  async keys() {
-    const database = await this.database
+  async keys(signal?: AbortSignal) {
+    const database = await abortable(this.database, signal)
+    assertNotAborted(signal)
     const keys = await idbRequest<IDBValidKey[]>(
       database.transaction(this.objectStoreName).objectStore(this.objectStoreName).getAllKeys(),
     )
+    assertNotAborted(signal)
     return keys.flatMap((key) =>
       typeof key === "string" && key.startsWith(this.prefix) ? [key.slice(this.prefix.length)] : [],
     )
   }
 
-  async delete(hash: string) {
-    const database = await this.database
+  async delete(hash: string, signal?: AbortSignal) {
+    const database = await abortable(this.database, signal)
+    assertNotAborted(signal)
     const transaction = database.transaction(this.objectStoreName, "readwrite", { durability: "strict" })
-    await Promise.all([
-      idbRequest(transaction.objectStore(this.objectStoreName).delete(this.key(hash))),
-      transactionCompletion(transaction),
-    ])
+    await idbTransaction(transaction, transaction.objectStore(this.objectStoreName).delete(this.key(hash)), signal)
   }
 
   private key(hash: string) {
@@ -280,12 +362,63 @@ function idbRequest<T>(value: IDBRequest<T>) {
   })
 }
 
+async function idbTransaction<T>(transaction: IDBTransaction, request: IDBRequest<T>, signal?: AbortSignal) {
+  const abort = () => {
+    try {
+      transaction.abort()
+    } catch {}
+  }
+  signal?.addEventListener("abort", abort, { once: true })
+  try {
+    await Promise.all([idbRequest(request), transactionCompletion(transaction)])
+    assertNotAborted(signal)
+  } catch (error) {
+    assertNotAborted(signal)
+    throw error
+  } finally {
+    signal?.removeEventListener("abort", abort)
+  }
+}
+
 function transactionCompletion(transaction: IDBTransaction) {
   return new Promise<void>((resolve, reject) => {
     transaction.oncomplete = () => resolve()
     transaction.onerror = () => reject(transaction.error ?? new Error("IndexedDB transaction failed"))
     transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB transaction was aborted"))
   })
+}
+
+function abortable<T>(operation: Promise<T>, signal?: AbortSignal) {
+  if (!signal) return operation
+  if (signal.aborted) {
+    void operation.catch(() => undefined)
+    return Promise.reject(abortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => {
+      signal.removeEventListener("abort", abort)
+      reject(abortError())
+    }
+    signal.addEventListener("abort", abort, { once: true })
+    operation.then(
+      (value) => {
+        signal.removeEventListener("abort", abort)
+        resolve(value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", abort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function assertNotAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw abortError()
+}
+
+function abortError() {
+  return new DOMException("The operation was aborted", "AbortError")
 }
 
 function opfsUnavailable(error: unknown) {
