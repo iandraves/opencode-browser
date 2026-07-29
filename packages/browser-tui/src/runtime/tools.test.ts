@@ -100,6 +100,15 @@ describe("browser agents", () => {
     ).toEqual(["execute", "glob", "grep", "list", "python", "read", "websearch"])
     expect(browserToolsForAgent("build")).toEqual(browserTools)
   })
+
+  test("uses deterministic browser permissions without interactive asks", () => {
+    expect(browserAgents.flatMap((agent) => agent.permission).some((rule) => rule.action === "ask")).toBe(false)
+    expect(browserAgents.find((agent) => agent.name === "build")?.permission).toContainEqual({
+      permission: "websearch",
+      pattern: "*",
+      action: "allow",
+    })
+  })
 })
 
 describe("browser tools", () => {

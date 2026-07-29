@@ -13,6 +13,10 @@ export type TuiHost = Readonly<{
     shell: boolean
     advancedSessionActions: boolean
     promptWhileBusy: boolean
+    appExit: boolean
+    cursorBlinking: boolean
+    interactivePermissions: boolean
+    nativeSelection: boolean
   }>
   system: Readonly<{
     os: string

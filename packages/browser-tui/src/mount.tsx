@@ -23,7 +23,10 @@ const config = TuiConfig.resolve({ plugin_enabled: {} }, { terminalSuspend: fals
 const keymap = createDefaultOpenTuiKeymap(renderer as never)
 const unregisterKeymap = registerOpencodeKeymap(keymap, renderer as never, config)
 const pluginRuntime = createPluginRuntime()
-const builtinHost = createBuiltinTuiPluginHost({ experimentalEventSystem: false })
+const builtinHost = createBuiltinTuiPluginHost({
+  experimentalEventSystem: false,
+  disabled: ["internal:sidebar-lsp"],
+})
 let disposeCommands = () => {}
 const pluginHost: TuiPluginHost = {
   async start(input) {
@@ -31,8 +34,10 @@ const pluginHost: TuiPluginHost = {
     disposeCommands()
     await builtinHost.start(input)
     disposeCommands =
-      input.api.command?.register(() => [...browserCommandCommands(input.api), ...browserWorkspaceCommands(input.api)]) ??
-      (() => {})
+      input.api.command?.register(() => [
+        ...browserCommandCommands(input.api),
+        ...browserWorkspaceCommands(input.api),
+      ]) ?? (() => {})
   },
   async dispose() {
     disposeCommands()
@@ -86,13 +91,17 @@ await render(() => {
       host={{
         build: { version: "1.18.5-browser", channel: "browser" },
         capabilities: {
-          disableCopyOnSelect: false,
+          disableCopyOnSelect: true,
           disableTerminalTitle: false,
           workspaces: false,
           showTimeToFirstDraw: false,
           shell: false,
           advancedSessionActions: false,
           promptWhileBusy: false,
+          appExit: false,
+          cursorBlinking: true,
+          interactivePermissions: false,
+          nativeSelection: true,
         },
         system: {
           os: navigator.platform,

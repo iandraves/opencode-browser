@@ -22,6 +22,16 @@ test("exercises the live OpenAI browser transport", async ({ page }) => {
   await apiKey.fill(key)
   await apiKey.press("Enter")
 
+  if (!valid) {
+    await expect(page.locator("#opencode")).toContainText(
+      /OpenAI did not return a browser-readable model list|OpenAI model verification failed \(401\)/,
+      { timeout: 15_000 },
+    )
+    await expect(page.getByText("Load failed", { exact: true })).toHaveCount(0)
+    console.log(diagnostics.join("\n"))
+    return
+  }
+
   const search = page.getByPlaceholder("Search")
   await expect(search).toBeVisible({ timeout: 15_000 })
   await search.fill("GPT-4.1 mini")
@@ -34,14 +44,5 @@ test("exercises the live OpenAI browser transport", async ({ page }) => {
       : "CORS canary",
   )
   await prompt.press("Enter")
-  if (valid) {
-    await expect(page.getByText("7319", { exact: true })).toBeVisible({ timeout: 30_000 })
-    return
-  }
-  await expect(page.locator("#opencode")).toContainText(
-    /OpenAI did not return a browser-readable response|Provider request failed \(401\)/,
-    { timeout: 15_000 },
-  )
-  await expect(page.getByText("Load failed", { exact: true })).toHaveCount(0)
-  console.log(diagnostics.join("\n"))
+  await expect(page.getByText("7319", { exact: true })).toBeVisible({ timeout: 30_000 })
 })

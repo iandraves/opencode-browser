@@ -59,10 +59,7 @@ const snapshotReasoningOptions: Record<SnapshotProviderID, Record<string, Reason
     "claude-opus-4-8": effortOptions("low", "medium", "high", "xhigh", "max"),
     "claude-opus-4-7": effortOptions("low", "medium", "high", "xhigh", "max"),
     "claude-opus-5": effortOptions("low", "medium", "high", "xhigh", "max"),
-    "claude-opus-4-5-20251101": [
-      ...effortOptions("low", "medium", "high"),
-      budgetOptions(1024),
-    ],
+    "claude-opus-4-5-20251101": [...effortOptions("low", "medium", "high"), budgetOptions(1024)],
     "claude-opus-4-5": [...effortOptions("low", "medium", "high"), budgetOptions(1024)],
     "claude-sonnet-5": [{ type: "toggle" }, ...effortOptions("low", "medium", "high", "xhigh", "max")],
     "claude-haiku-4-5-20251001": [budgetOptions(1024)],
@@ -87,7 +84,12 @@ const snapshotReasoningOptions: Record<SnapshotProviderID, Record<string, Reason
 export const browserProviderIDs = ["openai", "anthropic", "google", "openai-compatible"] as const
 export type BrowserProviderID = (typeof browserProviderIDs)[number]
 
-const standardProviderIDs = ["openai", "anthropic", "google"] as const satisfies readonly SnapshotProviderID[]
+export const browserStandardProviderIDs = [
+  "openai",
+  "anthropic",
+  "google",
+] as const satisfies readonly SnapshotProviderID[]
+export type BrowserStandardProviderID = (typeof browserStandardProviderIDs)[number]
 
 type Cost = {
   input: number
@@ -163,20 +165,46 @@ export type CatalogFetch = (input: RequestInfo | URL, init?: RequestInit) => Pro
 
 export class BrowserCatalog {
   private data = new Map<SnapshotProviderID, Map<string, BrowserCatalogModel>>(
-    standardProviderIDs.map((providerID) => [
+    browserStandardProviderIDs.map((providerID) => [
       providerID,
       new Map(catalogSnapshot[providerID].map((value) => [value[0], fromSnapshot(providerID, value)])),
     ]),
   )
+  private supported = new Map<SnapshotProviderID, Set<string>>(
+    browserStandardProviderIDs.map((providerID) => [
+      providerID,
+      new Set(catalogSnapshot[providerID].map((value) => value[0])),
+    ]),
+  )
+  private available = new Map<BrowserStandardProviderID, Set<string>>()
 
-  models(providerID: BrowserProviderID) {
+  models(providerID: BrowserProviderID, availability?: ReadonlySet<string>) {
     if (providerID === "openai-compatible") return []
-    return [...(this.data.get(providerID)?.values() ?? [])].toSorted(compareModels)
+    const available = availability ?? this.available.get(providerID)
+    return [...(this.data.get(providerID)?.values() ?? [])]
+      .filter((model) => !available || available.has(model.id))
+      .toSorted(compareModels)
   }
 
-  model(providerID: BrowserProviderID, modelID: string) {
+  model(providerID: BrowserProviderID, modelID: string, availability?: ReadonlySet<string>) {
     if (providerID === "openai-compatible") return
+    const available = availability ?? this.available.get(providerID)
+    if (available && !available.has(modelID)) return
     return this.data.get(providerID)?.get(modelID)
+  }
+
+  availableModels(providerID: BrowserStandardProviderID) {
+    const available = this.available.get(providerID)
+    return available ? [...available] : undefined
+  }
+
+  setAvailableModels(providerID: BrowserStandardProviderID, modelIDs: Iterable<string> | undefined) {
+    if (!modelIDs) {
+      this.available.delete(providerID)
+      return this.models(providerID).length
+    }
+    this.available.set(providerID, new Set([...modelIDs].filter(validID)))
+    return this.models(providerID).length
   }
 
   variant(providerID: BrowserProviderID, modelID: string, variantID: string) {
@@ -185,11 +213,12 @@ export class BrowserCatalog {
     return trustedVariants(providerID, model).find((variant) => variant.id === variantID)?.body
   }
 
-  defaultModel(providerID: BrowserProviderID, preferred?: string) {
-    if (preferred && (providerID === "openai-compatible" || this.model(providerID, preferred))) return preferred
+  defaultModel(providerID: BrowserProviderID, preferred?: string, availability?: ReadonlySet<string>) {
+    if (preferred && (providerID === "openai-compatible" || this.model(providerID, preferred, availability)))
+      return preferred
     const configured = definitions[providerID].defaultModel
-    if (configured && this.model(providerID, configured)) return configured
-    return this.models(providerID)[0]?.id
+    if (configured && this.model(providerID, configured, availability)) return configured
+    return this.models(providerID, availability)[0]?.id
   }
 
   legacyProvider(providerID: BrowserProviderID, custom?: CustomCatalogModel): Provider {
@@ -239,24 +268,47 @@ export class BrowserCatalog {
     const root = record(value)
     if (!root) return 0
     let accepted = 0
-    standardProviderIDs.forEach((providerID) => {
+    browserStandardProviderIDs.forEach((providerID) => {
       const provider = record(root[providerID])
       const models = record(provider?.models)
       if (!models || Object.keys(models).length > 256) return
-      const updates = Object.entries(models).flatMap(([modelID, input]) => {
-        const model = remoteModel(modelID, input)
-        if (!model || !browserCompatible(providerID, model)) return []
-        return [model]
-      })
-      if (!updates.length) return
       const current = this.data.get(providerID)
-      updates.forEach((model) => current?.set(model.id, model))
-      accepted += updates.length
+      Object.entries(models).forEach(([modelID, input]) => {
+        if (!this.supported.get(providerID)?.has(modelID)) return
+        const model = remoteModel(modelID, input)
+        if (!model) return
+        if (!browserCompatible(providerID, model)) {
+          if (current?.delete(model.id)) accepted += 1
+          return
+        }
+        current?.set(model.id, model)
+        accepted += 1
+      })
     })
     return accepted
   }
 
+  async applyRemoteTransaction(value: unknown, commit: () => Promise<void>) {
+    const previous = new Map(
+      [...this.data].map(([providerID, models]) => [providerID, new Map(models)]),
+    ) as typeof this.data
+    const updated = this.applyRemote(value)
+    if (updated === 0) return false
+    try {
+      await commit()
+      return true
+    } catch (error) {
+      this.data = previous
+      throw error
+    }
+  }
+
   async refresh(fetcher: CatalogFetch = fetch) {
+    const value = await this.fetchRemote(fetcher)
+    return value !== undefined && this.applyRemote(value) > 0
+  }
+
+  async fetchRemote(fetcher: CatalogFetch = fetch) {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 5_000)
     return fetcher("https://models.dev/api.json", {
@@ -267,16 +319,15 @@ export class BrowserCatalog {
       signal: controller.signal,
     })
       .then(async (response) => {
-        if (!response.ok) return false
-        if (!response.headers.get("content-type")?.toLowerCase().startsWith("application/json")) return false
+        if (!response.ok) return
+        if (!response.headers.get("content-type")?.toLowerCase().startsWith("application/json")) return
         const length = Number(response.headers.get("content-length") ?? 0)
-        if (Number.isFinite(length) && length > 5 * 1024 * 1024) return false
+        if (Number.isFinite(length) && length > 5 * 1024 * 1024) return
         const body = await response.text()
-        if (body.length > 5 * 1024 * 1024) return false
-        const value = parse(body)
-        return value !== undefined && this.applyRemote(value) > 0
+        if (body.length > 5 * 1024 * 1024) return
+        return parse(body)
       })
-      .catch(() => false)
+      .catch(() => undefined)
       .finally(() => clearTimeout(timeout))
   }
 }

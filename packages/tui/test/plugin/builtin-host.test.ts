@@ -202,6 +202,24 @@ test("activates real built-ins sequentially and disposes scoped resources in rev
   expect(shutdown.slice(-4)).toEqual(["slot:internal:home-footer", "host:dispose", "slots:dispose", "runtime:clear"])
 })
 
+test("omits host-disabled built-ins even when persisted state enables them", async () => {
+  const log: Log = { registrations: [], disposals: [] }
+  const api = createApi(log)
+  const runtime = createRuntime(log)
+  const host = createBuiltinTuiPluginHost({
+    experimentalEventSystem: false,
+    disabled: ["internal:sidebar-lsp"],
+  })
+  api.kv.set("plugin_enabled", { "internal:sidebar-lsp": true })
+
+  await host.start({ api, config: createTuiResolvedConfig(), runtime: runtime.runtime })
+
+  expect(runtime.view.status.some((item) => item.id === "internal:sidebar-lsp")).toBe(false)
+  expect(log.registrations).not.toContain("slot:internal:sidebar-lsp")
+  expect(await runtime.view.commands!.activate("internal:sidebar-lsp")).toBe(false)
+  await host.dispose()
+})
+
 test("KV enabled state overrides config and manual toggles persist", async () => {
   const ids = createBuiltinPlugins({ experimentalEventSystem: false }).map((plugin) => plugin.id)
   const plugin_enabled = Object.fromEntries(ids.map((id) => [id, false]))

@@ -70,6 +70,33 @@ export class RuntimeRunCoordinator {
     return this.enqueueMutation(operation, undefined, signal)
   }
 
+  read<T>(operation: () => Promise<T>, signal?: AbortSignal) {
+    if (signal?.aborted) return Promise.reject(new DOMException("The operation was aborted", "AbortError"))
+    const queued = this.mutations.then(() => {
+      if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError")
+      return operation()
+    })
+    this.mutations = queued.then(
+      () => {},
+      () => {},
+    )
+    if (!signal) return queued
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => reject(new DOMException("The operation was aborted", "AbortError"))
+      signal.addEventListener("abort", abort, { once: true })
+      queued.then(
+        (value) => {
+          signal.removeEventListener("abort", abort)
+          resolve(value)
+        },
+        (error: unknown) => {
+          signal.removeEventListener("abort", abort)
+          reject(error)
+        },
+      )
+    })
+  }
+
   mutateAfterAbort<T>(sessionID: string, operation: () => Promise<T>) {
     return this.enqueueMutation(operation, sessionID)
   }

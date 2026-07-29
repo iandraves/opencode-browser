@@ -31,6 +31,25 @@ describe("providerOptions", () => {
     expect(new Set(values).size).toBe(values.length)
   })
 
+  test("uses one clean provider section in browser mode", () => {
+    expect(
+      providerOptions(
+        [
+          { id: "openai", name: "OpenAI" },
+          { id: "anthropic", name: "Anthropic" },
+          { id: "google", name: "Google Gemini" },
+          { id: "openai-compatible", name: "OpenAI-compatible" },
+        ],
+        "browser",
+      ),
+    ).toEqual([
+      expect.objectContaining({ title: "OpenAI", category: "Providers", description: undefined }),
+      expect.objectContaining({ title: "Anthropic", category: "Providers", description: undefined }),
+      expect.objectContaining({ title: "Google Gemini", category: "Providers", description: undefined }),
+      expect.objectContaining({ title: "OpenAI-compatible", category: "Providers", description: undefined }),
+    ])
+  })
+
   test("normalizes and validates custom provider ids", () => {
     expect(normalizeCustomProviderID("  custom-provider  ")).toBe("custom-provider")
     expect(normalizeCustomProviderID("custom_provider")).toBe("custom_provider")

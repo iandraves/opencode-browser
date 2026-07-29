@@ -107,6 +107,8 @@ test("connects a provider and streams a session through the worker", async ({ pa
   await expect(page.locator("#opencode")).toContainText("Created hello.txt in the browser workspace.", {
     timeout: 15_000,
   })
+  await expect(page.getByText("LSP", { exact: true })).toHaveCount(0)
+  await expect(page.getByText("LSPs are disabled", { exact: true })).toHaveCount(0)
   await expect(page.locator("#opencode")).toContainText("hello.txt")
   await expect(page.locator("#opencode")).toContainText("Modified Files")
   await expect.poll(async () => (await providerRequests(run)).length).toBe(2)
@@ -320,6 +322,53 @@ test("connects a provider and streams a session through the worker", async ({ pa
 
 test("connects a standard provider with only a key and unlocks its model catalog", async ({ page, browserName }) => {
   await stubCatalogRefresh(page)
+  let modelStatus = 200
+  let modelPending: Promise<void> | undefined
+  let finishModelRequest = () => {}
+  const modelRequests: { authorization: string | null; referer: string | null }[] = []
+  await page.route("https://api.openai.com/v1/models", async (route) => {
+    const request = route.request()
+    const headers = {
+      "access-control-allow-origin": applicationOrigin,
+      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-headers": "accept, authorization",
+      "content-type": "application/json",
+    }
+    if (request.method() === "OPTIONS") return route.fulfill({ status: 204, headers })
+    modelRequests.push({
+      authorization: request.headers().authorization ?? null,
+      referer: request.headers().referer ?? null,
+    })
+    if (modelPending) await modelPending
+    if (modelStatus !== 200)
+      return route.fulfill({ status: modelStatus, headers, body: JSON.stringify({ error: { message: "temporary" } }) })
+    await route.fulfill({
+      status: 200,
+      headers,
+      body: JSON.stringify({
+        object: "list",
+        data: [
+          { id: "gpt-4.1-mini", object: "model", owned_by: "openai" },
+          { id: "text-embedding-3-small", object: "model", owned_by: "openai" },
+        ],
+      }),
+    })
+  })
+  await page.route("https://api.anthropic.com/v1/models**", (route) => {
+    const headers = {
+      "access-control-allow-origin": applicationOrigin,
+      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-headers": "accept, x-api-key, anthropic-version, anthropic-dangerous-direct-browser-access",
+      "content-type": "application/json",
+    }
+    return route.request().method() === "OPTIONS"
+      ? route.fulfill({ status: 204, headers })
+      : route.fulfill({
+          status: 200,
+          headers,
+          body: JSON.stringify({ data: [{ id: "claude-haiku-4-5" }], has_more: false }),
+        })
+  })
   await page.goto("./")
   await expect(page.locator("#opencode")).toContainText("Connect a provider", { timeout: 15_000 })
   await page.getByText("OpenAI", { exact: true }).click()
@@ -330,8 +379,10 @@ test("connects a standard provider with only a key and unlocks its model catalog
   await apiKey.fill("standard-test-key")
   await apiKey.press("Enter")
 
-  await expect(page.getByText("GPT-5.6", { exact: true }).last()).toBeVisible({ timeout: 15_000 })
-  await expect(page.getByText("GPT-5.6 Terra", { exact: true }).last()).toBeVisible()
+  await expect(page.getByText("GPT-4.1 mini", { exact: true }).last()).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByText("GPT-5.6", { exact: true })).toHaveCount(0)
+  await expect(page.getByText("text-embedding-3-small", { exact: true })).toHaveCount(0)
+  expect(modelRequests).toEqual([{ authorization: "Bearer standard-test-key", referer: null }])
 
   const persisted = await page.evaluate(async () => {
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -374,7 +425,217 @@ test("connects a standard provider with only a key and unlocks its model catalog
   })
   expect(persisted).toEqual({
     credential: browserName === "webkit" ? undefined : { key: "standard-test-key", metadata: {} },
-    modelDefaults: [{ providerID: "openai", modelID: "gpt-5.6" }],
-    selectedModel: { providerID: "openai", modelID: "gpt-5.6" },
+    modelDefaults: [{ providerID: "openai", modelID: "gpt-4.1-mini" }],
+    selectedModel: { providerID: "openai", modelID: "gpt-4.1-mini" },
   })
+  if (browserName === "webkit") return
+
+  await page.getByText("GPT-4.1 mini", { exact: true }).last().click()
+  await page.evaluate(async () => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("opencode-browser-runtime", 1)
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const read = <T>(key: string) =>
+      new Promise<T>((resolve, reject) => {
+        const request = database.transaction("runtime").objectStore("runtime").get(key)
+        request.onsuccess = () => resolve(request.result as T)
+        request.onerror = () => reject(request.error)
+      })
+    const state = await read<{
+      credentials: { providerID: string; iv: number[]; data: number[] }[]
+      modelDefaults: { providerID: string; modelID: string }[]
+    }>("state")
+    const key = await read<CryptoKey>("vault-key")
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const data = await crypto.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv,
+        additionalData: new TextEncoder().encode("opencode-browser-credential:anthropic:v1"),
+      },
+      key,
+      new TextEncoder().encode(JSON.stringify({ key: "anthropic-test-key", metadata: {} })),
+    )
+    state.credentials.push({ providerID: "anthropic", iv: [...iv], data: [...new Uint8Array(data)] })
+    state.modelDefaults.push({ providerID: "anthropic", modelID: "claude-sonnet-5" })
+    await new Promise<void>((resolve, reject) => {
+      const request = database.transaction("runtime", "readwrite").objectStore("runtime").put(state, "state")
+      request.onsuccess = () => resolve()
+      request.onerror = () => reject(request.error)
+    })
+    database.close()
+  })
+  modelStatus = 503
+  modelPending = new Promise<void>((resolve) => {
+    finishModelRequest = resolve
+  })
+  const startupStarted = Date.now()
+  await page.reload()
+  await expect(page.locator("html")).toHaveAttribute("data-opencode-runtime", "ready", { timeout: 5_000 })
+  const startupPrompt = page.getByPlaceholder(/Ask anything/)
+  await expect(startupPrompt).toBeVisible({ timeout: 5_000 })
+  await startupPrompt.fill("/models")
+  await expect(page.getByText("/models", { exact: true }).last()).toBeVisible()
+  await startupPrompt.press("Enter")
+  await expect(page.getByText("Claude Haiku 4.5 (latest)", { exact: true }).last()).toBeVisible({ timeout: 5_000 })
+  expect(Date.now() - startupStarted).toBeLessThan(8_000)
+  await page.keyboard.press("Escape")
+  await expect(page.locator("#opencode")).toContainText("No provider selected")
+  finishModelRequest()
+  modelPending = undefined
+  await page.waitForTimeout(100)
+  const stateAfterFailure = await page.evaluate(async () => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("opencode-browser-runtime", 1)
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const state = await new Promise<{
+      modelDefaults: { providerID: string; modelID: string }[]
+      selectedModel?: { providerID: string; modelID: string }
+    }>((resolve, reject) => {
+      const request = database.transaction("runtime").objectStore("runtime").get("state")
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    database.close()
+    return state
+  })
+  expect(stateAfterFailure.selectedModel).toEqual({ providerID: "openai", modelID: "gpt-4.1-mini" })
+  expect(stateAfterFailure.modelDefaults.find((item) => item.providerID === "anthropic")).toEqual({
+    providerID: "anthropic",
+    modelID: "claude-haiku-4-5",
+  })
+
+  modelStatus = 200
+  await page.reload()
+  await expect(page.getByPlaceholder(/Ask anything/)).toBeVisible({ timeout: 15_000 })
+  await expect(page.locator("#opencode")).toContainText("GPT-4.1 mini")
+})
+
+test("does not store a standard credential when its model list cannot be verified", async ({ page }) => {
+  await stubCatalogRefresh(page)
+  await page.route("https://api.openai.com/v1/models", (route) => {
+    const headers = {
+      "access-control-allow-origin": applicationOrigin,
+      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-headers": "accept, authorization",
+      "content-type": "application/json",
+    }
+    return route.request().method() === "OPTIONS"
+      ? route.fulfill({ status: 204, headers })
+      : route.fulfill({ status: 401, headers, body: JSON.stringify({ error: { message: "invalid key" } }) })
+  })
+  await page.goto("./")
+  await page.getByText("OpenAI", { exact: true }).click()
+  const apiKey = page.getByPlaceholder("API key", { exact: true })
+  await apiKey.fill("invalid-key")
+  await apiKey.press("Enter")
+
+  await expect(page.locator("#opencode")).toContainText("OpenAI model verification failed (401)", { timeout: 15_000 })
+  const credentials = await page.evaluate(async () => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("opencode-browser-runtime", 1)
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const state = await new Promise<{ credentials: { providerID: string }[] }>((resolve, reject) => {
+      const request = database.transaction("runtime").objectStore("runtime").get("state")
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    database.close()
+    return state.credentials
+  })
+  expect(credentials).toEqual([])
+})
+
+test("submits a standard credential once while model verification is pending", async ({ page }) => {
+  await stubCatalogRefresh(page)
+  let modelRequests = 0
+  let finishVerification = () => {}
+  const verificationPending = new Promise<void>((resolve) => {
+    finishVerification = resolve
+  })
+  await page.route("https://api.openai.com/v1/models", async (route) => {
+    const headers = {
+      "access-control-allow-origin": applicationOrigin,
+      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-headers": "accept, authorization",
+      "content-type": "application/json",
+    }
+    if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers })
+    modelRequests += 1
+    await verificationPending
+    return route.fulfill({
+      status: 200,
+      headers,
+      body: JSON.stringify({ data: [{ id: "gpt-4.1-mini" }] }),
+    })
+  })
+  await page.goto("./")
+  await page.getByText("OpenAI", { exact: true }).click()
+  const apiKey = page.getByPlaceholder("API key", { exact: true })
+  await apiKey.fill("standard-test-key")
+  await apiKey.press("Enter")
+
+  await expect(page.getByText("Verifying credential...", { exact: true })).toBeVisible()
+  await expect(apiKey).toBeDisabled()
+  await page.keyboard.press("Enter")
+  await page.keyboard.press("Enter")
+  await expect.poll(() => modelRequests).toBe(1)
+
+  finishVerification()
+  await expect(page.getByText("GPT-4.1 mini", { exact: true }).last()).toBeVisible({ timeout: 15_000 })
+})
+
+test("cancels standard credential verification when its dialog is dismissed", async ({ page }) => {
+  await stubCatalogRefresh(page)
+  let finishVerification = () => {}
+  const verificationPending = new Promise<void>((resolve) => {
+    finishVerification = resolve
+  })
+  await page.route("https://api.openai.com/v1/models", async (route) => {
+    const headers = {
+      "access-control-allow-origin": applicationOrigin,
+      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-headers": "accept, authorization",
+      "content-type": "application/json",
+    }
+    if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers })
+    await verificationPending
+    await route
+      .fulfill({ status: 200, headers, body: JSON.stringify({ data: [{ id: "gpt-4.1-mini" }] }) })
+      .catch(() => undefined)
+  })
+  await page.goto("./")
+  await page.getByText("OpenAI", { exact: true }).click()
+  const apiKey = page.getByPlaceholder("API key", { exact: true })
+  await apiKey.fill("standard-test-key")
+  await apiKey.press("Enter")
+  await expect(apiKey).toBeDisabled()
+
+  await page.keyboard.press("Escape")
+  await expect(apiKey).toBeHidden()
+  finishVerification()
+  await page.waitForTimeout(100)
+  await expect(page.getByText("GPT-4.1 mini", { exact: true })).toHaveCount(0)
+
+  const credentials = await page.evaluate(async () => {
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("opencode-browser-runtime", 1)
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const state = await new Promise<{ credentials: { providerID: string }[] }>((resolve, reject) => {
+      const request = database.transaction("runtime").objectStore("runtime").get("state")
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    database.close()
+    return state.credentials
+  })
+  expect(credentials).toEqual([])
 })

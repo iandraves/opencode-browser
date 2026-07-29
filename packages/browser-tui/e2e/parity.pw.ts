@@ -201,6 +201,11 @@ test("maps DOM selections to OpenTUI display-cell offsets", async ({ page }) => 
 
 test("preserves browser paste and hides unsupported native actions", async ({ page }) => {
   await page.goto("./")
+  await expect(page.getByText("Providers", { exact: true })).toHaveCount(1)
+  await expect(page.getByText("Popular", { exact: true })).toHaveCount(0)
+  await expect(page.getByText("(ChatGPT Plus/Pro or API key)", { exact: true })).toHaveCount(0)
+  await expect(page.getByText("(API key)", { exact: true })).toHaveCount(0)
+  await expect(page.getByText("Other", { exact: true })).toHaveCount(0)
   await dismissProviderDialog(page)
   const prompt = page.getByPlaceholder(/Ask anything/)
 
@@ -223,6 +228,26 @@ test("preserves browser paste and hides unsupported native actions", async ({ pa
   await expect(page.getByText("/fork", { exact: true })).toHaveCount(0)
   await expect(page.getByText("/compact", { exact: true })).toHaveCount(0)
   await expect(page.getByText("/undo", { exact: true })).toHaveCount(0)
+  await expect(page.getByText("/exit", { exact: true })).toHaveCount(0)
+  await expect(page.getByText("/move", { exact: true })).toHaveCount(0)
+
+  await prompt.fill("")
+  await page.keyboard.press("Control+p")
+  const palette = page.getByPlaceholder("Search", { exact: true })
+  await palette.fill("Exit the app")
+  await expect(page.getByText("No results found", { exact: true })).toBeVisible()
+  await palette.fill("Move session")
+  await expect(page.getByText("No results found", { exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+
+  const rendererDestroyed = () =>
+    page.evaluate(
+      () => (Reflect.get(globalThis, Symbol.for("opencode.browser.renderer")) as { isDestroyed: boolean }).isDestroyed,
+    )
+  expect(await rendererDestroyed()).toBe(false)
+  await prompt.fill("/exit")
+  await prompt.press("Enter")
+  await expect.poll(rendererDestroyed).toBe(false)
 })
 
 test("inserts a credential paste once and suppresses the browser default", async ({ page }) => {
@@ -242,6 +267,23 @@ test("inserts a credential paste once and suppresses the browser default", async
 
   expect(defaultPrevented).toBe(true)
   await expect(apiKey).toHaveValue("sk-test-single")
+  await page.evaluate(() => {
+    window.addEventListener("copy", (event) => {
+      const target = event.target
+      if (!(target instanceof HTMLTextAreaElement)) return
+      Reflect.set(globalThis, "__opencodeNativeCopy", target.value.slice(target.selectionStart, target.selectionEnd))
+    })
+  })
+  await apiKey.evaluate((element) => {
+    if (!(element instanceof HTMLTextAreaElement)) throw new Error("Expected the API key textarea")
+    element.focus()
+    element.setSelectionRange(0, element.value.length)
+  })
+  await page.keyboard.press("Control+c")
+  await expect(apiKey).toHaveValue("sk-test-single")
+  await expect(apiKey).toBeVisible()
+  await page.keyboard.press("Meta+c")
+  await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, "__opencodeNativeCopy"))).toBe("sk-test-single")
 })
 
 test("keeps the native composition usable at a mobile viewport", async ({ page }) => {

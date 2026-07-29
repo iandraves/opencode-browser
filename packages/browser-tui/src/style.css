@@ -225,6 +225,12 @@ body {
   animation: opentui-blink 1s step-end infinite;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .opentui-editor-cursor[data-blinking="true"] {
+    animation: none;
+  }
+}
+
 .opentui-control {
   resize: none;
   border: 0;

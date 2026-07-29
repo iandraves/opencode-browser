@@ -204,14 +204,16 @@ export function DialogProvider(props: ParentProps) {
         position="absolute"
         zIndex={3000}
         onMouseDown={(evt: { button: number; preventDefault(): void; stopPropagation(): void }) => {
-          if (!host.capabilities.disableCopyOnSelect) return
+          if (!host.capabilities.disableCopyOnSelect || host.capabilities.nativeSelection) return
           if (evt.button !== MouseButton.RIGHT) return
 
           if (!copySelection()) return
           evt.preventDefault()
           evt.stopPropagation()
         }}
-        onMouseUp={!host.capabilities.disableCopyOnSelect ? copySelection : undefined}
+        onMouseUp={
+          !host.capabilities.disableCopyOnSelect && !host.capabilities.nativeSelection ? copySelection : undefined
+        }
       >
         <Show when={value.stack.length}>
           <Dialog onClose={() => value.clear()} size={value.size}>

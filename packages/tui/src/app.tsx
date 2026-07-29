@@ -150,6 +150,10 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                   shell: true,
                   advancedSessionActions: true,
                   promptWhileBusy: true,
+                  appExit: true,
+                  cursorBlinking: false,
+                  interactivePermissions: true,
+                  nativeSelection: false,
                 },
                 system: {
                   os: describeOS(),

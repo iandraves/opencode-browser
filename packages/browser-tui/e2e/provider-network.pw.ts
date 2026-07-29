@@ -2,6 +2,13 @@ import { expect, test, type Page } from "@playwright/test"
 
 const providerOrigin = `http://127.0.0.1:${process.env.PLAYWRIGHT_PROVIDER_PORT ?? 4174}`
 const applicationOrigin = `http://127.0.0.1:${process.env.PLAYWRIGHT_PORT ?? 4173}`
+const providerRequests = (run: string) =>
+  fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
+    (response) =>
+      response.json() as Promise<
+        { body: { tools?: { function?: { name?: string } }[]; messages?: { role?: string; content?: string }[] } }[]
+      >,
+  )
 
 test.beforeEach(async ({ page }) => {
   await page.route("https://models.dev/api.json", (route) =>
@@ -22,10 +29,21 @@ async function connect(page: Page, scenario: string, run: string) {
   const apiKey = page.getByPlaceholder("API key", { exact: true })
   await apiKey.fill("test-key")
   await apiKey.press("Enter")
-  await page.getByText("mock-model", { exact: true }).last().click()
-  const prompt = page.locator("#opencode textarea").last()
-  await expect(prompt).toBeVisible()
-  return prompt
+  const prompt = page.getByPlaceholder(/Ask anything/)
+  const search = page.getByPlaceholder("Search", { exact: true })
+  await expect
+    .poll(
+      async () =>
+        (await search.isVisible()) ||
+        (await prompt.evaluate((element) => document.activeElement === element).catch(() => false)),
+    )
+    .toBe(true)
+  if (await search.isVisible()) {
+    await search.fill("mock-model")
+    await search.press("Enter")
+  }
+  await expect(prompt).toBeFocused()
+  return page.locator("#opencode textarea").last()
 }
 
 test("performs a real CORS preflight and consumes chunked SSE", async ({ page, browserName }, testInfo) => {
@@ -186,9 +204,7 @@ test("runs MicroPython over a fresh read-only workspace snapshot", async ({ page
     ]),
   )
   const pythonOutput = entries[2]?.body.messages?.findLast((message) => message.role === "tool")?.content ?? ""
-  expect(pythonOutput).toBe(
-    "workspace snowman: \u2603\nOSError 30\njs blocked\nsocket blocked\npython complete",
-  )
+  expect(pythonOutput).toBe("workspace snowman: \u2603\nOSError 30\njs blocked\nsocket blocked\npython complete")
   const readOutput = entries[3]?.body.messages?.findLast((message) => message.role === "tool")?.content ?? ""
   expect(readOutput).toBe("1: workspace snowman: \u2603\n2: ")
 })
@@ -246,11 +262,8 @@ test("searches the live web through the fixed bounded transport", async ({ page,
   const prompt = await connect(page, "websearch", run)
   await prompt.fill("Search the live web")
   await prompt.press("Enter")
-  await expect(page.getByText("Permission required", { exact: true })).toBeVisible({ timeout: 15_000 })
-  await expect(page.locator("#opencode")).toContainText("current browser standards")
-  expect(searches).toHaveLength(0)
-  await page.keyboard.press("Enter")
   await expect(page.getByText("Web search execution complete.", { exact: true })).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByText("Permission required", { exact: true })).toHaveCount(0)
 
   expect(searches).toHaveLength(1)
   expect(searches[0]).toMatchObject({
@@ -276,12 +289,30 @@ test("searches the live web through the fixed bounded transport", async ({ page,
       expect.objectContaining({ function: expect.objectContaining({ name: "python" }) }),
     ]),
   )
-  expect(entries[1]?.body.tools?.map((tool) => tool.function?.name).toSorted()).toEqual(["glob", "grep", "list", "read"])
-  const outputs = entries[1]?.body.messages?.filter((message) => message.role === "tool").map((message) => message.content) ?? []
+  expect(entries[1]?.body.tools?.map((tool) => tool.function?.name).toSorted()).toEqual([
+    "glob",
+    "grep",
+    "list",
+    "read",
+  ])
+  const outputs =
+    entries[1]?.body.messages?.filter((message) => message.role === "tool").map((message) => message.content) ?? []
   expect(outputs.some((output) => output?.includes("untrusted external content"))).toBe(true)
   expect(outputs.some((output) => output?.includes("https://example.com/browser-standards"))).toBe(true)
   expect(outputs.some((output) => output?.includes("Browser tool is not enabled for this turn: python"))).toBe(true)
   expect(micropythonRequests).toHaveLength(0)
+
+  await prompt.fill("Continue without another search")
+  await prompt.press("Enter")
+  await expect.poll(async () => (await providerRequests(run)).length).toBe(3)
+  const continued = await providerRequests(run)
+  expect(continued[2]?.body.tools?.map((tool) => tool.function?.name)).toEqual(
+    expect.arrayContaining(["websearch", "python", "write"]),
+  )
+  const continuedContext = continued[2]?.body.messages?.map((message) => message.content).join("\n") ?? ""
+  expect(continuedContext).toContain("Prior web-assisted response omitted from later model context")
+  expect(continuedContext).not.toContain("Browser standards result")
+  expect(continuedContext).not.toContain("https://example.com/browser-standards")
 })
 
 test("terminates Python that exceeds the execution budget", async ({ page, browserName }, testInfo) => {

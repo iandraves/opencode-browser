@@ -13,6 +13,7 @@ import { useToast } from "../ui/toast"
 import { useRoute } from "./route"
 import { usePermission } from "./permission"
 import { useTuiPersistence } from "./persistence"
+import { useTuiHost } from "./host"
 
 export type LocalTheme = {
   secondary: RGBA
@@ -61,6 +62,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     const event = useEvent()
     const permission = usePermission()
     const persistence = useTuiPersistence()
+    const host = useTuiHost()
 
     function isModelValid(model: { providerID: string; modelID: string }) {
       const provider = sync.data.provider.find((item) => item.id === model.providerID)
@@ -215,6 +217,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               modelID,
             }
           }
+          if (host.build.channel === "browser") return undefined
         }
 
         for (const item of modelStore.recent) {
@@ -223,16 +226,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           }
         }
 
-        const provider = sync.data.provider[0]
-        if (!provider) return undefined
-        const defaultModel = sync.data.provider_default[provider.id]
-        const firstModel = Object.values(provider.models)[0]
-        const model = defaultModel ?? firstModel?.id
-        if (!model) return undefined
-        return {
-          providerID: provider.id,
-          modelID: model,
-        }
+        return sync.data.provider.flatMap((provider) => {
+          const configured = sync.data.provider_default[provider.id]
+          const model = configured && provider.models[configured] ? configured : Object.values(provider.models)[0]?.id
+          return model ? [{ providerID: provider.id, modelID: model }] : []
+        })[0]
       })
 
       const currentModel = createMemo(() => {

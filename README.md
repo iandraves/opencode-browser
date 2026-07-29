@@ -14,6 +14,7 @@ The real OpenCode terminal UI, adapted to run as a static browser application. I
 ## Capabilities
 
 - OpenAI Responses, Anthropic Messages, Gemini, and HTTPS OpenAI-compatible Chat Completions
+- Credential-scoped official-provider model discovery instead of an unverified static model list
 - Streaming text and provider-native function calls
 - Sandboxed workspace tools, confined JavaScript, and one-shot MicroPython 1.28 execution
 - Human-only read-only commands for workspace Python files and constrained ripgrep searches

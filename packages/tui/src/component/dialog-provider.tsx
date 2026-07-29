@@ -1,4 +1,4 @@
-import { createMemo, createSignal, onMount, Show } from "solid-js"
+import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import { useSync } from "../context/sync"
 import { map, pipe, sortBy } from "remeda"
 import { DialogSelect } from "../ui/dialog-select"
@@ -15,6 +15,7 @@ import { isConsoleManagedProvider } from "../util/provider-origin"
 import { useConnected } from "./use-connected"
 import { useBindings } from "../keymap"
 import { useClipboard } from "../context/clipboard"
+import { useTuiHost } from "../context/host"
 
 const PROVIDER_PRIORITY: Record<string, number> = {
   opencode: 0,
@@ -44,7 +45,11 @@ type ProviderOption =
       type: "custom"
     })
 
-export function providerOptions(list: { id: string; name: string }[]): ProviderOption[] {
+export function providerOptions(
+  list: { id: string; name: string }[],
+  mode: "native" | "browser" = "native",
+): ProviderOption[] {
+  const browser = mode === "browser"
   return [
     ...pipe(
       list,
@@ -58,22 +63,28 @@ export function providerOptions(list: { id: string; name: string }[]): ProviderO
         title: provider.name,
         value: provider.id,
         providerID: provider.id,
-        description: {
-          opencode: "(Recommended)",
-          anthropic: "(API key)",
-          openai: "(ChatGPT Plus/Pro or API key)",
-          "opencode-go": "Low cost subscription for everyone",
-        }[provider.id],
-        category: provider.id in PROVIDER_PRIORITY ? "Popular" : "Providers",
+        description: browser
+          ? undefined
+          : {
+              opencode: "(Recommended)",
+              anthropic: "(API key)",
+              openai: "(ChatGPT Plus/Pro or API key)",
+              "opencode-go": "Low cost subscription for everyone",
+            }[provider.id],
+        category: browser ? "Providers" : provider.id in PROVIDER_PRIORITY ? "Popular" : "Providers",
       })),
     ),
-    {
-      type: "custom",
-      title: "Other",
-      value: CUSTOM_PROVIDER_OPTION_VALUE,
-      description: "Custom provider",
-      category: "Providers",
-    },
+    ...(browser
+      ? []
+      : [
+          {
+            type: "custom" as const,
+            title: "Other",
+            value: CUSTOM_PROVIDER_OPTION_VALUE,
+            description: "Custom provider",
+            category: "Providers",
+          },
+        ]),
   ]
 }
 
@@ -90,6 +101,7 @@ export function createDialogProviderOptions() {
   const toast = useToast()
   const { theme } = useTheme()
   const onboarded = useConnected()
+  const host = useTuiHost()
 
   async function promptCustomProviderID(): Promise<string | undefined> {
     const value = await DialogPrompt.show(dialog, "Other", {
@@ -115,7 +127,7 @@ export function createDialogProviderOptions() {
 
   const options = createMemo(() => {
     return pipe(
-      providerOptions(sync.data.provider_next.all),
+      providerOptions(sync.data.provider_next.all, host.build.channel === "browser" ? "browser" : "native"),
       map((provider) => {
         if (provider.type === "custom") {
           return {
@@ -361,11 +373,16 @@ function ApiMethod(props: ApiMethodProps) {
   const sync = useSync()
   const toast = useToast()
   const { theme } = useTheme()
+  const [busy, setBusy] = createSignal(false)
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
 
   return (
     <DialogPrompt
       title={props.title}
       placeholder="API key"
+      busy={busy()}
+      busyText="Verifying credential..."
       description={() =>
         ({
           opencode: (
@@ -393,30 +410,46 @@ function ApiMethod(props: ApiMethodProps) {
         })[props.providerID] ?? undefined
       }
       onConfirm={async (value) => {
-        if (!value) return
-        const result = await sdk.client.auth.set({
-          providerID: props.providerID,
-          auth: {
-            type: "api",
-            key: value,
-            ...(props.metadata ? { metadata: props.metadata } : {}),
-          },
-        })
-        if (result.error) {
-          toast.show({ variant: "error", message: JSON.stringify(result.error) })
-          return
+        if (!value || busy()) return
+        setBusy(true)
+        try {
+          const result = await sdk.client.auth
+            .set(
+              {
+                providerID: props.providerID,
+                auth: {
+                  type: "api",
+                  key: value,
+                  ...(props.metadata ? { metadata: props.metadata } : {}),
+                },
+              },
+              { signal: controller.signal },
+            )
+            .catch((error) => {
+              if (controller.signal.aborted) return
+              throw error
+            })
+          if (!result || controller.signal.aborted) return
+          if (result.error) {
+            toast.show({ variant: "error", message: JSON.stringify(result.error) })
+            return
+          }
+          await sdk.client.instance.dispose()
+          if (controller.signal.aborted) return
+          await sync.bootstrap()
+          if (controller.signal.aborted) return
+          if (props.custom && !sync.data.provider_next.all.some((provider) => provider.id === props.providerID)) {
+            toast.show({
+              variant: "info",
+              message: `Saved credential for ${props.providerID}. Configure it in opencode.json to use it.`,
+            })
+            dialog.clear()
+            return
+          }
+          dialog.replace(() => <DialogModel providerID={props.providerID} />)
+        } finally {
+          setBusy(false)
         }
-        await sdk.client.instance.dispose()
-        await sync.bootstrap()
-        if (props.custom && !sync.data.provider_next.all.some((provider) => provider.id === props.providerID)) {
-          toast.show({
-            variant: "info",
-            message: `Saved credential for ${props.providerID}. Configure it in opencode.json to use it.`,
-          })
-          dialog.clear()
-          return
-        }
-        dialog.replace(() => <DialogModel providerID={props.providerID} />)
       }}
     />
   )

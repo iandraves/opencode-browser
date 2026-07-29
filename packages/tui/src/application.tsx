@@ -354,7 +354,7 @@ function App(props: {
   const offSelectionKeys = keymap.intercept(
     "key",
     ({ event }) => {
-      if (!host.capabilities.disableCopyOnSelect) return
+      if (!host.capabilities.disableCopyOnSelect || host.capabilities.nativeSelection) return
       Selection.handleSelectionKey(renderer, toast, event, clipboard)
     },
     { priority: 1 },
@@ -365,16 +365,17 @@ function App(props: {
   })
 
   // Wire up console copy-to-clipboard via opentui's onCopySelection callback
-  renderer.console.onCopySelection = async (text: string) => {
-    if (!text || text.length === 0) return
+  if (!host.capabilities.disableCopyOnSelect && !host.capabilities.nativeSelection)
+    renderer.console.onCopySelection = async (text: string) => {
+      if (!text || text.length === 0) return
 
-    await clipboard
-      .write?.(text)
-      .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
-      .catch(toast.error)
+      await clipboard
+        .write?.(text)
+        .then(() => toast.show({ message: "Copied to clipboard", variant: "info" }))
+        .catch(toast.error)
 
-    renderer.clearSelection()
-  }
+      renderer.clearSelection()
+    }
   const [terminalTitleEnabled, setTerminalTitleEnabled] = createSignal(kv.get("terminal_title_enabled", true))
   const [pasteSummaryEnabled, setPasteSummaryEnabled] = createSignal(
     kv.get("paste_summary_enabled", !sync.data.config.experimental?.disable_paste_summary),
@@ -760,6 +761,7 @@ function App(props: {
         title: "Exit the app",
         slashName: "exit",
         slashAliases: ["quit", "q"],
+        enabled: host.capabilities.appExit,
         run: () => exit(),
         category: "System",
       },
@@ -877,6 +879,7 @@ function App(props: {
         title:
           local.permission.mode === "auto" ? "Disable auto-approve permissions" : "Enable auto-approve permissions",
         category: "System",
+        enabled: host.capabilities.interactivePermissions,
         run: () => {
           local.permission.toggle()
           dialog.clear()
@@ -1020,14 +1023,18 @@ function App(props: {
       flexDirection="column"
       backgroundColor={theme.background}
       onMouseDown={(evt) => {
-        if (!host.capabilities.disableCopyOnSelect) return
+        if (!host.capabilities.disableCopyOnSelect || host.capabilities.nativeSelection) return
         if (evt.button !== MouseButton.RIGHT) return
 
         if (!Selection.copy(renderer, toast, clipboard)) return
         evt.preventDefault()
         evt.stopPropagation()
       }}
-      onMouseUp={!host.capabilities.disableCopyOnSelect ? () => Selection.copy(renderer, toast, clipboard) : undefined}
+      onMouseUp={
+        !host.capabilities.disableCopyOnSelect && !host.capabilities.nativeSelection
+          ? () => Selection.copy(renderer, toast, clipboard)
+          : undefined
+      }
     >
       <Show when={host.capabilities.showTimeToFirstDraw}>
         <TimeToFirstDraw />

@@ -15,6 +15,7 @@ import type { HostPluginApi, HostSlots } from "./slots"
 
 export type BuiltinTuiPluginHostOptions = {
   experimentalEventSystem: boolean
+  disabled?: readonly string[]
 }
 
 type PluginScope = {
@@ -81,7 +82,10 @@ export function createBuiltinTuiPluginHost(options: BuiltinTuiPluginHostOptions)
       if (started) return started
       started = (async () => {
         const stamp = Date.now()
-        const plugins = createBuiltinPlugins(options).map((plugin) => createPluginEntry(plugin, stamp))
+        const disabled = new Set(options.disabled)
+        const plugins = createBuiltinPlugins(options)
+          .filter((plugin) => !disabled.has(plugin.id))
+          .map((plugin) => createPluginEntry(plugin, stamp))
         const next: RuntimeState = {
           api: input.api,
           runtime: input.runtime,

@@ -61,6 +61,34 @@ describe("RuntimeRunCoordinator", () => {
     expect(events).toEqual(["run", "run-complete", "endpoint"])
   })
 
+  test("state reads wait until a mutation is fully committed", async () => {
+    const runs = new RuntimeRunCoordinator()
+    const committed = deferred<void>()
+    const events: string[] = []
+    const mutation = runs.mutate(async () => {
+      events.push("mutation")
+      await committed.promise
+      events.push("committed")
+    })
+    await waitFor(() => events.includes("mutation"))
+
+    const read = runs.read(async () => events.push("read"))
+    expect(events).toEqual(["mutation"])
+    committed.resolve(undefined)
+    await Promise.all([mutation, read])
+    expect(events).toEqual(["mutation", "committed", "read"])
+  })
+
+  test("state reads do not reject an otherwise idle provider turn", async () => {
+    const runs = new RuntimeRunCoordinator()
+    const finished = deferred<void>()
+    const reading = runs.read(async () => finished.promise)
+
+    await expect(runs.run("session", new AbortController().signal, async () => "complete")).resolves.toBe("complete")
+    finished.resolve(undefined)
+    await reading
+  })
+
   test("removes a cancelled endpoint mutation while an active turn drains", async () => {
     const runs = new RuntimeRunCoordinator()
     const turn = deferred<void>()

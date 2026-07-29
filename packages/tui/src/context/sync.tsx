@@ -167,8 +167,28 @@ export const {
         .then((x) => (x.data ?? []).toSorted((a, b) => a.id.localeCompare(b.id)))
     }
 
+    let catalogRefresh = 0
     event.subscribe((event, { directory, workspace }) => {
       switch (event.type) {
+        case "catalog.updated": {
+          const generation = ++catalogRefresh
+          const current = project.workspace.current()
+          void Promise.all([
+            sdk.client.config.providers({ workspace: current }),
+            sdk.client.provider.list({ workspace: current }),
+            sdk.client.config.get({ workspace: current }),
+          ]).then(([providers, providerList, config]) => {
+            if (generation !== catalogRefresh || current !== project.workspace.current()) return
+            if (!providers.data || !providerList.data || !config.data) return
+            batch(() => {
+              setStore("provider", reconcile(providers.data.providers))
+              setStore("provider_default", reconcile(providers.data.default))
+              setStore("provider_next", reconcile(providerList.data))
+              setStore("config", reconcile(config.data))
+            })
+          })
+          break
+        }
         case "server.instance.disposed":
           void bootstrap()
           break

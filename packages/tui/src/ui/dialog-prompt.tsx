@@ -65,6 +65,7 @@ export function DialogPrompt(props: DialogPromptProps) {
         }
       : {}
     textarea.traits = traits
+    if ("setDisabled" in textarea && typeof textarea.setDisabled === "function") textarea.setDisabled(!!props.busy)
     if (props.busy) {
       textarea.blur()
       return

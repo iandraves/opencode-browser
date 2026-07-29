@@ -5,6 +5,7 @@ This package runs the real OpenCode TUI as a static browser application. It uses
 ## Capabilities
 
 - OpenAI Responses, Anthropic Messages, Gemini, and HTTPS OpenAI-compatible Chat Completions
+- Credential-scoped model discovery for OpenAI, Anthropic, and Gemini; models.dev supplies metadata but cannot make a model visible by itself
 - Streaming text and provider-native function calls
 - One globally serialized provider turn with draining cancellation and ordered endpoint mutations
 - A persistent binary-safe virtual workspace rooted at `/workspace`
@@ -17,6 +18,7 @@ This package runs the real OpenCode TUI as a static browser application. It uses
 - Durable sessions, messages, workspace manifests, TUI state, and encrypted provider credentials in IndexedDB where browser vault persistence is supported
 - Durable running/completed/error metadata for each confined JavaScript child tool call
 - Folder import and versioned workspace bundle import/export through the TUI command palette
+- Exact browser-host local date, time, UTC offset, IANA time zone, and UTC instant in every user request's model context
 
 Open the command palette with `ctrl+p`, then search for `Browser` to find workspace commands. The `/command` shortcut accepts only `python <workspace-file.py> [args...]` and `rg [approved flags] <pattern> [paths...]`. It does not invoke a shell, expand metacharacters, use environment variables, or search `PATH`, and it is never advertised as a model tool. Folder import accepts text and binary files and replaces the current virtual workspace. Workspace bundle wire version 2 stores every file as a base64 `{path,data}` entry, so exports round-trip arbitrary bytes.
 
@@ -28,9 +30,10 @@ The application is static, but model requests leave the browser and go directly 
 
 - Remote custom endpoints must use HTTPS. Plain HTTP is accepted only for `localhost` and loopback IPv4.
 - Provider requests omit browser credentials, reject redirects, and use a no-referrer policy.
+- Official provider connections are verified before storage by calling the provider's model-list API with the submitted key. The visible list is restricted to provider-returned model IDs that this browser adapter explicitly supports. OpenAI-compatible model IDs remain an explicit manual choice because that protocol has no universal discovery endpoint.
 - Web search accepts only a query and bounded result count, calls only `https://mcp.exa.ai/mcp`, omits credentials and referrers, rejects redirects, enforces a 25-second deadline, and bounds both transport and tool output. Search results are explicitly marked as untrusted external content.
-- Every external search query is shown in the TUI and requires the user to allow it once, allow searches until the runtime restarts, or reject it. The confined JavaScript tool cannot invoke web search.
-- A user request may issue at most three web searches and a provider turn may return at most 16 tool calls. After a successful search, only read-only workspace tools remain available until the next user request so search-result prompt injection cannot trigger writes, deletion, execution, or data-bearing follow-up searches.
+- Browser agent tools never pause for interactive permission prompts. Web search runs directly when the model calls it; a model-authored query can therefore include any prompt or workspace information already visible to that model despite instructions not to send secrets. Do not put sensitive data in a web-search-enabled session if that disclosure risk is unacceptable. The confined JavaScript tool still cannot invoke web search, and the fixed endpoint, query limits, output limits, and post-search lockdown remain enforced.
+- A user request may issue at most three web searches and a provider turn may return at most 16 tool calls. After a successful search, only read-only workspace tools remain available until the next user request. Before a later request is sent to the model, the prior web-assisted response and external tool output are replaced with a fixed marker in model context while remaining visible in the local transcript.
 - API keys are encrypted with AES-256-GCM. The non-extractable key and ciphertext are stored separately in IndexedDB.
 - Non-extractable does not protect against code already executing in this origin. A same-origin script could request decryption through Web Crypto. The CSP therefore permits only same-origin scripts and workers.
 - GitHub Pages project sites under one `*.github.io` hostname share an origin. On that shared hostname, provider credentials are intentionally session-only and must be entered again after reload.
@@ -43,7 +46,7 @@ The application is static, but model requests leave the browser and go directly 
 - Model and human-command Python snapshots may omit unsupported paths, path conflicts, or files beyond the interpreter's aggregate metadata limits. Human commands always preserve the requested script. Any omission is reported before script stderr or model-tool output.
 - Human commands accept only JSON-style double-quoted tokens, literal unquoted arguments, workspace `.py` paths, and a fixed allowlist of ripgrep flags. They cannot invoke arbitrary binaries, inline Python, shell syntax, network access, or persistent workspace mutation. Runs are globally serialized with model turns and mutations, cancellable, and output-bounded.
 - Ripgrep snapshots preserve native glob semantics but may omit unsupported paths or files beyond aggregate guest path-metadata limits. Omissions are reported and mark the result as truncated.
-- There is no shell, host filesystem access, arbitrary process execution, arbitrary tool network access, Git runtime, or binary-file editing tool. `websearch` is the only agent network tool and cannot choose its endpoint or request shape. Confined JavaScript, MicroPython, and pinned ripgrep WASI each run inside bounded workers; the native-style guests receive read-only workspace copies and are terminated after one operation.
+- There is no shell, host filesystem access, arbitrary process execution, arbitrary tool network access, Git runtime, native LSP process, or binary-file editing tool. `websearch` is the only agent network tool and cannot choose its endpoint or request shape. Confined JavaScript, MicroPython, and pinned ripgrep WASI each run inside bounded workers; the native-style guests receive read-only workspace copies and are terminated after one operation.
 
 GitHub Pages cannot set custom response headers. `index.html` includes a CSP meta policy, but response-header-only controls such as `frame-ancestors`, COOP, and COEP require deployment on a host that supports headers.
 

@@ -48,9 +48,64 @@ describe("browser provider catalog", () => {
     expect(catalog.defaultModel("openai", "missing-model")).toBe("gpt-5.6")
   })
 
+  test("shows only live credential-scoped models after provider discovery", () => {
+    const catalog = new BrowserCatalog()
+
+    expect(catalog.model("openai", "gpt-5.6")).toBeDefined()
+    expect(catalog.setAvailableModels("openai", ["gpt-4.1-mini", "text-embedding-3-small"])).toBe(1)
+    expect(catalog.models("openai").map((model) => model.id)).toEqual(["gpt-4.1-mini"])
+    expect(catalog.model("openai", "gpt-5.6")).toBeUndefined()
+    expect(catalog.defaultModel("openai")).toBe("gpt-4.1-mini")
+
+    catalog.setAvailableModels("openai", ["gpt-5.6"])
+    const candidate = new Set(["gpt-4.1-mini"])
+    expect(catalog.defaultModel("openai", undefined, candidate)).toBe("gpt-4.1-mini")
+    expect(catalog.models("openai").map((model) => model.id)).toEqual(["gpt-5.6"])
+
+    catalog.setAvailableModels("openai", ["gpt-4.1"])
+    expect(catalog.models("openai").map((model) => model.id)).toEqual(["gpt-4.1"])
+    catalog.setAvailableModels("openai", undefined)
+    expect(catalog.model("openai", "gpt-5.6")).toBeDefined()
+  })
+
+  test("does not let models.dev make a model visible without provider availability", () => {
+    const catalog = new BrowserCatalog()
+    const remote = remoteModel("gpt-5.6")
+    const unsupported = remoteModel("remote-coding-model")
+    catalog.setAvailableModels("openai", ["gpt-4.1-mini"])
+
+    expect(catalog.applyRemote({ openai: { models: { [remote.id]: remote, [unsupported.id]: unsupported } } })).toBe(1)
+    expect(catalog.model("openai", remote.id)).toBeUndefined()
+    expect(catalog.model("openai", unsupported.id)).toBeUndefined()
+    expect(catalog.models("openai").map((model) => model.id)).toEqual(["gpt-4.1-mini"])
+  })
+
+  test("can restore a supported model after remote metadata temporarily removes it", () => {
+    const catalog = new BrowserCatalog()
+    const model = remoteModel("gpt-4.1-mini")
+
+    expect(catalog.applyRemote({ openai: { models: { [model.id]: { ...model, status: "deprecated" } } } })).toBe(1)
+    expect(catalog.model("openai", model.id)).toBeUndefined()
+    expect(catalog.applyRemote({ openai: { models: { [model.id]: model } } })).toBe(1)
+    expect(catalog.model("openai", model.id)?.name).toBe("Remote Coding Model")
+  })
+
+  test("rolls remote metadata back when its durable reconciliation fails", async () => {
+    const catalog = new BrowserCatalog()
+    const model = remoteModel("gpt-4.1-mini")
+    const original = catalog.model("openai", model.id)
+
+    await expect(
+      catalog.applyRemoteTransaction({ openai: { models: { [model.id]: model } } }, async () => {
+        throw new Error("persistence failed")
+      }),
+    ).rejects.toThrow("persistence failed")
+    expect(catalog.model("openai", model.id)).toEqual(original)
+  })
+
   test("accepts validated remote metadata without changing trusted adapters or endpoints", async () => {
     const catalog = new BrowserCatalog()
-    const remote = remoteModel("remote-coding-model")
+    const remote = remoteModel("gpt-4.1-mini")
     let init: RequestInit | undefined
     const updated = await catalog.refresh(async (_input, value) => {
       init = value
@@ -134,7 +189,9 @@ describe("browser provider catalog", () => {
     expect(Object.keys(anthropic?.variants ?? {})).toEqual(expect.arrayContaining(["low", "medium", "high", "max"]))
     expect(Object.keys(google?.variants ?? {})).toEqual(expect.arrayContaining(["minimal", "low", "medium", "high"]))
     expect(catalog.currentModels("openai").find((model) => model.id === "gpt-5.6")?.variants).toEqual(
-      expect.arrayContaining([expect.objectContaining({ id: "high", body: { reasoning: { effort: "high", summary: "auto" } } })]),
+      expect.arrayContaining([
+        expect.objectContaining({ id: "high", body: { reasoning: { effort: "high", summary: "auto" } } }),
+      ]),
     )
     expect(catalog.variant("openai", "gpt-5.6", "high")).toEqual({
       reasoning: { effort: "high", summary: "auto" },
@@ -157,15 +214,17 @@ describe("browser provider catalog", () => {
 
   test("treats remote reasoning options as authoritative", () => {
     const catalog = new BrowserCatalog()
-    const absent = remoteModel("remote-absent-options")
-    const disabled = { ...remoteModel("remote-disabled-options"), reasoning_options: [] }
+    const absent = remoteModel("gpt-5")
+    const disabled = { ...remoteModel("gpt-5-mini"), reasoning_options: [] }
     const constrained = {
-      ...remoteModel("remote-constrained-options"),
+      ...remoteModel("gpt-5-nano"),
       reasoning_options: [{ type: "effort", values: ["high"] }],
     }
 
     expect(
-      catalog.applyRemote({ openai: { models: { [absent.id]: absent, [disabled.id]: disabled, [constrained.id]: constrained } } }),
+      catalog.applyRemote({
+        openai: { models: { [absent.id]: absent, [disabled.id]: disabled, [constrained.id]: constrained } },
+      }),
     ).toBe(3)
     expect(catalog.legacyProvider("openai").models[absent.id]?.variants).toEqual({})
     expect(catalog.legacyProvider("openai").models[disabled.id]?.variants).toEqual({})

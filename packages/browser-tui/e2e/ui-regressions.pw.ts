@@ -29,13 +29,30 @@ async function connectCompatible(page: Page, scenario: string, run: string) {
 }
 
 async function connectOpenAI(page: Page) {
+  await page.route("https://api.openai.com/v1/models", (route) => {
+    const headers = {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, OPTIONS",
+      "access-control-allow-headers": "accept, authorization",
+    }
+    return route.request().method() === "OPTIONS"
+      ? route.fulfill({ status: 204, headers })
+      : route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          headers,
+          body: JSON.stringify({ object: "list", data: [{ id: "gpt-5", object: "model", owned_by: "openai" }] }),
+        })
+  })
   await page.goto("./")
   await expect(page.locator("#opencode")).toContainText("Connect a provider", { timeout: 15_000 })
   await page.getByText("OpenAI", { exact: true }).click()
   const key = page.getByPlaceholder("API key", { exact: true })
   await key.fill("test-key")
   await key.press("Enter")
-  await page.getByText("GPT-5.6", { exact: true }).last().click()
+  const modelSearch = page.getByPlaceholder("Search", { exact: true })
+  await expect(modelSearch).toBeVisible({ timeout: 15_000 })
+  await modelSearch.press("Enter")
   const variants = page.getByText("Select variant", { exact: true })
   await expect(variants).toBeVisible()
   await page.getByText("Default", { exact: true }).last().click()
@@ -67,9 +84,7 @@ async function longWriteLayout(page: Page) {
       const cellHeight = Number.parseFloat(getComputedStyle(root).getPropertyValue("--opencode-cell-height"))
       const renderer = Reflect.get(globalThis, Symbol.for("opencode.browser.renderer")) as {
         root: {
-          findDescendantById(id: string):
-            | { lineInfo?: { lineSources?: number[] }; width: number }
-            | undefined
+          findDescendantById(id: string): { lineInfo?: { lineSources?: number[] }; width: number } | undefined
         }
       }
       const renderable = renderer.root.findDescendantById((element as HTMLElement).dataset.opentuiId ?? "")
@@ -113,10 +128,15 @@ test("keeps the working indicator on fixed cells across animation cycles", async
   await prompt.fill("Keep working")
   await prompt.press("Enter")
 
-  const spinner = page.locator(".opentui-text").filter({ hasText: /^[■⬝]{8}$/ }).last()
+  const spinner = page
+    .locator(".opentui-text")
+    .filter({ hasText: /^[■⬝]{8}$/ })
+    .last()
   await expect(spinner).toBeVisible({ timeout: 5_000 })
   const geometry = await spinner.evaluate((element) => {
-    const cell = Number.parseFloat(getComputedStyle(document.querySelector("#opencode")!).getPropertyValue("--opencode-cell-width"))
+    const cell = Number.parseFloat(
+      getComputedStyle(document.querySelector("#opencode")!).getPropertyValue("--opencode-cell-width"),
+    )
     const spans = [...element.querySelectorAll("span")].map((span) => span.getBoundingClientRect().width)
     return { cell, spans, width: element.getBoundingClientRect().width }
   })
@@ -200,7 +220,9 @@ test("wraps a long single-line write and refreshes its line gutter after resize"
         {
           body: {
             messages?: { role?: string; content?: string }[]
-            tools?: { function?: { name?: string; parameters?: { properties?: Record<string, { description?: string }> } } }[]
+            tools?: {
+              function?: { name?: string; parameters?: { properties?: Record<string, { description?: string }> } }
+            }[]
           }
         }[]
       >,
@@ -235,15 +257,17 @@ test("renders the prompt cursor as a terminal block", async ({ page }) => {
     }
   })
   expect(geometry.style).toBe("block")
-  expect(geometry.blinking).toBe("false")
-  expect(geometry.animation).toBe("none")
+  expect(geometry.blinking).toBe("true")
+  expect(geometry.animation).toBe("opentui-blink")
   expect(geometry.width).toBeCloseTo(geometry.cellWidth, 0)
   expect(geometry.height).toBeCloseTo(geometry.cellHeight, 0)
   await expect(prompt).toHaveCSS("caret-color", "rgba(0, 0, 0, 0)")
 
   const editor = prompt.locator("..")
   const columns = await editor.evaluate((element) => {
-    const cell = Number.parseFloat(getComputedStyle(document.querySelector("#opencode")!).getPropertyValue("--opencode-cell-width"))
+    const cell = Number.parseFloat(
+      getComputedStyle(document.querySelector("#opencode")!).getPropertyValue("--opencode-cell-width"),
+    )
     return Math.round(element.getBoundingClientRect().width / cell)
   })
   for (const length of [columns - 1, columns, columns + 1]) {
@@ -255,9 +279,43 @@ test("renders the prompt cursor as a terminal block", async ({ page }) => {
     expect(position[0]!.y).toBeGreaterThanOrEqual(position[1]!.y)
     expect(position[0]!.y + position[0]!.height).toBeLessThanOrEqual(position[1]!.y + position[1]!.height + 1)
   }
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await expect(cursor).toHaveCSS("animation-name", "none")
 })
 
-test("maps transcript selection to renderables and copies on mouseup", async ({ page }) => {
+test("uses native browser copy for selected prompt text", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.addEventListener("copy", (event) => {
+      const target = event.target
+      if (!(target instanceof HTMLTextAreaElement)) return
+      Reflect.set(globalThis, "__opencodeNativeCopy", target.value.slice(target.selectionStart, target.selectionEnd))
+    })
+  })
+  await page.goto("./")
+  await dismissProviderDialog(page)
+  const prompt = page.getByPlaceholder(/Ask anything/)
+  await prompt.fill("copy prompt text")
+  await prompt.evaluate((element) => {
+    if (!(element instanceof HTMLTextAreaElement)) throw new Error("Expected the prompt textarea")
+    element.focus()
+    element.setSelectionRange(0, 4)
+  })
+
+  await page.keyboard.press("Control+c")
+  await expect(prompt).toHaveValue("copy prompt text")
+  await expect
+    .poll(() =>
+      prompt.evaluate((element) =>
+        element instanceof HTMLTextAreaElement ? [element.selectionStart, element.selectionEnd] : [],
+      ),
+    )
+    .toEqual([0, 4])
+  await page.keyboard.press("Meta+c")
+  await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, "__opencodeNativeCopy"))).toBe("copy")
+  await expect(prompt).toHaveValue("copy prompt text")
+})
+
+test("keeps transcript selection until the user explicitly copies it", async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -305,20 +363,54 @@ test("maps transcript selection to renderables and copies on mouseup", async ({ 
   })
   expect(selected.text).toBe("Run /connect")
   expect(selected.renderables.length).toBeGreaterThan(0)
+  expect(await page.evaluate(() => Reflect.get(globalThis, "__opencodeCopied"))).toBeUndefined()
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("Run /connect")
+  await page.keyboard.press("Control+c")
   await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, "__opencodeCopied"))).toBe("Run /connect")
-  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("")
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("Run /connect")
 
   await page.evaluate(() => Reflect.deleteProperty(globalThis, "__opencodeCopied"))
+  await page.evaluate(() => window.getSelection()?.removeAllRanges())
   const bounds = (await target.boundingBox())!
-  const cellWidth = await page.locator("#opencode").evaluate((element) =>
-    Number.parseFloat(getComputedStyle(element).getPropertyValue("--opencode-cell-width")),
-  )
+  const cellWidth = await page
+    .locator("#opencode")
+    .evaluate((element) => Number.parseFloat(getComputedStyle(element).getPropertyValue("--opencode-cell-width")))
   await page.mouse.move(bounds.x + 1, bounds.y + bounds.height / 2)
   await page.mouse.down()
   await page.mouse.move(bounds.x + cellWidth * 13, bounds.y + bounds.height / 2, { steps: 10 })
   await page.mouse.up()
-  await expect.poll(() => page.evaluate(() => Reflect.get(globalThis, "__opencodeCopied") ?? "")).toContain("Run /connect")
-  await expect(page.getByPlaceholder(/Ask anything/)).toBeFocused()
+  expect(await page.evaluate(() => Reflect.get(globalThis, "__opencodeCopied"))).toBeUndefined()
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString() ?? "")).toContain("Run /connect")
+})
+
+test("keeps dialog selections native on mouseup and right-click", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        readText: async () => "",
+        writeText: async (text: string) => Reflect.set(globalThis, "__opencodeCopied", text),
+      },
+    })
+  })
+  await page.goto("./")
+  const target = page.getByText("Connect a provider", { exact: true }).last()
+  const selection = await target.evaluate((element) => {
+    const range = document.createRange()
+    range.selectNodeContents(element)
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    const mouseup = new MouseEvent("mouseup", { bubbles: true, cancelable: true })
+    element.dispatchEvent(mouseup)
+    const selected = selection?.toString()
+    const rightClick = new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 2 })
+    element.dispatchEvent(rightClick)
+    return { mouseup: mouseup.defaultPrevented, rightClick: rightClick.defaultPrevented, text: selected }
+  })
+
+  expect(selection).toEqual({ mouseup: false, rightClick: false, text: "Connect a provider" })
+  expect(await page.evaluate(() => Reflect.get(globalThis, "__opencodeCopied"))).toBeUndefined()
 })
 
 test("renders streamed provider reasoning through the native thinking lifecycle", async ({ page, browserName }) => {
@@ -353,15 +445,20 @@ test("exposes model variants and lowers the selected effort into the provider re
   const filter = page.getByPlaceholder("Search", { exact: true })
   await filter.fill("x".repeat(201))
   const filterHeight = await filter.evaluate((element) => element.getBoundingClientRect().height)
-  const cellHeight = await page.locator("#opencode").evaluate((element) =>
-    Number.parseFloat(getComputedStyle(element).getPropertyValue("--opencode-cell-height")),
-  )
+  const cellHeight = await page
+    .locator("#opencode")
+    .evaluate((element) => Number.parseFloat(getComputedStyle(element).getPropertyValue("--opencode-cell-height")))
   expect(filterHeight).toBeCloseTo(cellHeight, 0)
   const filterCursor = filter.locator("..").locator(".opentui-editor-cursor")
   await expect(filterCursor).toBeVisible()
-  const [filterCursorBounds, filterBounds] = await Promise.all([filterCursor.boundingBox(), filter.locator("..").boundingBox()])
+  const [filterCursorBounds, filterBounds] = await Promise.all([
+    filterCursor.boundingBox(),
+    filter.locator("..").boundingBox(),
+  ])
   expect(filterCursorBounds!.x).toBeGreaterThanOrEqual(filterBounds!.x)
-  expect(filterCursorBounds!.x + filterCursorBounds!.width).toBeLessThanOrEqual(filterBounds!.x + filterBounds!.width + 1)
+  expect(filterCursorBounds!.x + filterCursorBounds!.width).toBeLessThanOrEqual(
+    filterBounds!.x + filterBounds!.width + 1,
+  )
   await filter.clear()
   await page.getByText("high", { exact: true }).last().click()
   await expect(page.locator("#opencode")).toContainText("high")

@@ -1,9 +1,5 @@
 import type { Agent } from "@opencode-ai/sdk/v2/client"
-import type {
-  JavaScriptExecutionOptions,
-  JavaScriptExecutionResult,
-  JavaScriptToolCall,
-} from "./javascript-protocol"
+import type { JavaScriptExecutionOptions, JavaScriptExecutionResult, JavaScriptToolCall } from "./javascript-protocol"
 import type { ProviderTool } from "./provider"
 import type { PythonExecutionOptions, PythonExecutionResult } from "./python-protocol"
 import { selectPythonSnapshot } from "./python-snapshot"
@@ -70,12 +66,12 @@ export const defaultBrowserAgentName: BrowserAgentName = "build"
 export const browserAgents: BrowserAgent[] = [
   {
     name: "build",
-    description: "The default agent. Executes tools based on configured permissions.",
+    description: "The default agent. Executes tools allowed by the browser sandbox.",
     mode: "primary",
     native: true,
     permission: [
       { permission: "*", pattern: "*", action: "allow" },
-      { permission: "websearch", pattern: "*", action: "ask" },
+      { permission: "websearch", pattern: "*", action: "allow" },
     ],
     options: {},
   },
@@ -90,7 +86,7 @@ export const browserAgents: BrowserAgent[] = [
       { permission: "list", pattern: "*", action: "allow" },
       { permission: "glob", pattern: "*", action: "allow" },
       { permission: "grep", pattern: "*", action: "allow" },
-      { permission: "websearch", pattern: "*", action: "ask" },
+      { permission: "websearch", pattern: "*", action: "allow" },
       { permission: "execute", pattern: "*", action: "allow" },
       { permission: "python", pattern: "*", action: "allow" },
     ],
@@ -122,7 +118,8 @@ export const browserTools: ProviderTool[] = [
   },
   {
     name: "write",
-    description: "Create or replace a UTF-8 text file in the browser workspace, preserving the supplied content exactly.",
+    description:
+      "Create or replace a UTF-8 text file in the browser workspace, preserving the supplied content exactly.",
     inputSchema: {
       type: "object",
       properties: {

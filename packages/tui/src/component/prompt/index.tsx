@@ -549,6 +549,7 @@ export function Prompt(props: PromptProps) {
         name: "session.move",
         category: "Session",
         slashName: "move",
+        enabled: host.capabilities.advancedSessionActions,
         run: () => {
           move.open()
         },
@@ -962,7 +963,7 @@ export function Prompt(props: PromptProps) {
     const agent = local.agent.current()
     if (!agent) return false
     const trimmed = store.prompt.input.trim()
-    if (trimmed === "exit" || trimmed === "quit" || trimmed === ":q") {
+    if (host.capabilities.appExit && (trimmed === "exit" || trimmed === "quit" || trimmed === ":q")) {
       void exit()
       return true
     }
@@ -1438,7 +1439,7 @@ export function Prompt(props: PromptProps) {
               onMouseDown={(r: MouseEvent) => r.target?.focus()}
               focusedBackgroundColor={theme.backgroundElement}
               cursorColor={props.disabled ? theme.backgroundElement : theme.text}
-              cursorStyle={{ style: "block", blinking: false }}
+              cursorStyle={{ style: "block", blinking: host.capabilities.cursorBlinking && animationsEnabled() }}
               syntaxStyle={syntax()}
             />
             <box flexDirection="row" flexShrink={0} paddingTop={1} gap={1} justifyContent="space-between">

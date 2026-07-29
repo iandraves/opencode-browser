@@ -1743,6 +1743,11 @@ export class TextareaRenderable extends Renderable {
     this.emit("traits-changed", this.traitsValue)
   }
 
+  setDisabled(value: boolean) {
+    this.control.disabled = value
+    this.control.setAttribute("aria-busy", String(value))
+  }
+
   setText(value: string) {
     if (value === this.plainText) return
     this.control.value = value
@@ -2291,8 +2296,7 @@ export class TextareaRenderable extends Renderable {
   private updateCursor() {
     const start = this.control.selectionStart ?? 0
     const end = this.control.selectionEnd ?? start
-    const visible =
-      this.showCursorValue && this.focused && document.activeElement === this.control && start === end
+    const visible = this.showCursorValue && this.focused && document.activeElement === this.control && start === end
     this.cursor.hidden = !visible
     if (!visible) return
 
@@ -4183,6 +4187,21 @@ export class CliRenderer extends EventEmitter {
 
     const keydown = (event: KeyboardEvent) => {
       if (event.isComposing || event.key === "Process") return
+      const copying = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c"
+      if (copying && this.currentFocusedEditor?.hasSelection()) return
+      const selection = window.getSelection()
+      if (
+        copying &&
+        selection &&
+        !selection.isCollapsed &&
+        selection.anchorNode &&
+        this.container.contains(selection.anchorNode)
+      ) {
+        const text = selection.toString()
+        if (!text || !navigator.clipboard?.writeText) return
+        void navigator.clipboard.writeText(text).catch(() => undefined)
+        return
+      }
       const sequence = event.key
       if (this.rawInputHandlers.some((handler) => handler(sequence))) return
       const key = new KeyEvent(
@@ -4223,7 +4242,11 @@ export class CliRenderer extends EventEmitter {
     const restoreEditorFocus = (editor: TextareaRenderable | null) => {
       setTimeout(() => {
         if (!editor || this.currentFocusedEditor !== editor || editor.isDestroyed || !editor.focused) return
-        if (!document.hasFocus() || document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement)
+        if (
+          !document.hasFocus() ||
+          document.activeElement instanceof HTMLInputElement ||
+          document.activeElement instanceof HTMLTextAreaElement
+        )
           return
         const selection = window.getSelection()
         if (selection && !selection.isCollapsed) return
