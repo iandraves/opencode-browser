@@ -32,6 +32,8 @@ import { batch, onMount } from "solid-js"
 import path from "path"
 import { useKV } from "./kv"
 import { usePermission } from "./permission"
+import { useTuiHost } from "./host"
+import { limitMessageHistory } from "./message-history"
 
 const emptyConsoleState: ConsoleState = {
   consoleManagedProviders: [],
@@ -61,6 +63,7 @@ export const {
     const startup = useTuiStartup()
     const kv = useKV()
     const permission = usePermission()
+    const host = useTuiHost()
     const [store, setStore] = createStore<{
       status: "loading" | "partial" | "complete"
       provider: Provider[]
@@ -352,20 +355,20 @@ export const {
             }),
           )
           const updated = store.message[event.properties.info.sessionID]
-          if (updated.length > 100) {
-            const oldest = updated[0]
+          const history = limitMessageHistory(updated, host.capabilities.fullSessionHistory)
+          if (history.removed.length) {
             batch(() => {
               setStore(
                 "message",
                 event.properties.info.sessionID,
                 produce((draft) => {
-                  draft.shift()
+                  draft.splice(0, history.removed.length)
                 }),
               )
               setStore(
                 "part",
                 produce((draft) => {
-                  delete draft[oldest.id]
+                  history.removed.forEach((message) => delete draft[message.id])
                 }),
               )
             })
@@ -614,7 +617,9 @@ export const {
           const task = (async () => {
             const [session, messages, todo, diff] = await Promise.all([
               sdk.client.session.get({ sessionID }, { throwOnError: true }),
-              sdk.client.session.messages({ sessionID, limit: 100 }),
+              sdk.client.session.messages(
+                host.capabilities.fullSessionHistory ? { sessionID } : { sessionID, limit: 100 },
+              ),
               sdk.client.session.todo({ sessionID }),
               sdk.client.session.diff({ sessionID }),
             ])
@@ -635,8 +640,9 @@ export const {
                     (message) => tracker.messages.has(message.id) && !infos.some((item) => item.id === message.id),
                   ),
                 )
-                const removed = infos.slice(0, -100)
-                const visible = infos.slice(-100)
+                const history = limitMessageHistory(infos, host.capabilities.fullSessionHistory)
+                const removed = history.removed
+                const visible = history.visible
                 const visibleIDs = new Set(visible.map((message) => message.id))
                 for (const message of messages.data ?? []) {
                   if (!visibleIDs.has(message.info.id)) {

@@ -65,9 +65,12 @@ const server = Bun.serve({
             return
           }
           controller.enqueue(encoder.encode(chunk))
-        setTimeout(() => write(index + 1), scenario === "reasoning" ? 350 : 40)
+          setTimeout(() => write(index + 1), scenario === "reasoning" ? 350 : 40)
         }
-        setTimeout(() => write(0), scenario === "slow" ? 2_000 : scenario === "spinner" ? 3_000 : 300)
+        setTimeout(
+          () => write(0),
+          scenario === "slow" ? 2_000 : scenario === "spinner" ? 3_000 : 300,
+        )
       },
       cancel() {
         cancelled = true
@@ -94,7 +97,10 @@ function providerChunks(scenario: string, requestNumber: number) {
   if (scenario === "long-layout") {
     const content = [
       "LAYOUT_FIRST_LINE",
-      ...Array.from({ length: 160 }, (_, index) => `streamed line ${String(index + 1).padStart(3, "0")} ${"x".repeat(90)}`),
+      ...Array.from(
+        { length: 160 },
+        (_, index) => `streamed line ${String(index + 1).padStart(3, "0")} ${"x".repeat(90)}`,
+      ),
       "LAYOUT_LAST_LINE",
     ].join("\n")
     return Array.from({ length: 8 }, (_, index) => {
@@ -114,6 +120,15 @@ function providerChunks(scenario: string, requestNumber: number) {
       `data: ${JSON.stringify({ choices: [{ delta: { content: "LONG_SINGLE_LINE_WRITE_COMPLETE" }, finish_reason: "stop" }] })}\n\n`,
     ]
   }
+  if (scenario === "unbounded-tools") {
+    if (requestNumber <= 20)
+      return [
+        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: `call_unbounded_${requestNumber}`, function: { name: "list", arguments: "{}" } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+      ]
+    return [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "Completed 20 tool turns without a runtime cap." }, finish_reason: "stop" }] })}\n\n`,
+    ]
+  }
   if (scenario === "ripgrep") {
     if (requestNumber === 1)
       return [
@@ -130,66 +145,37 @@ function providerChunks(scenario: string, requestNumber: number) {
   if (scenario === "websearch") {
     if (requestNumber === 1)
       return [
-        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [
-          { index: 0, id: "call_websearch", function: { name: "websearch", arguments: JSON.stringify({ query: "current browser standards", numResults: 2 }) } },
-          { index: 1, id: "call_post_search_python", function: { name: "python", arguments: JSON.stringify({ code: "print('must not run')" }) } },
-        ] }, finish_reason: "tool_calls" }] })}\n\n`,
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_websearch",
+                    function: {
+                      name: "websearch",
+                      arguments: JSON.stringify({ query: "current browser standards", numResults: 2 }),
+                    },
+                  },
+                  {
+                    index: 1,
+                    id: "call_post_search_write",
+                    function: {
+                      name: "write",
+                      arguments: JSON.stringify({ filePath: "must-not-write.txt", content: "blocked\n" }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+        })}\n\n`,
       ]
     return [
       `data: ${JSON.stringify({ choices: [{ delta: { content: "Web search execution complete." }, finish_reason: "stop" }] })}\n\n`,
     ]
-  }
-  if (
-    scenario === "python" ||
-    scenario === "python-timeout" ||
-    scenario === "python-output-limit" ||
-    scenario === "python-cancel"
-  ) {
-    if (requestNumber === 1 && scenario === "python")
-      return [
-        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_python_write", function: { name: "write", arguments: JSON.stringify({ filePath: "python-input.txt", content: "workspace snowman: \u2603\n" }) } }] }, finish_reason: "tool_calls" }] })}\n\n`,
-      ]
-    if ((requestNumber === 2 && scenario === "python") || (requestNumber === 1 && scenario !== "python")) {
-      const code =
-        scenario === "python"
-          ? [
-              "print(open('python-input.txt').read(), end='')",
-              "try:",
-              " open('python-input.txt', 'w').write('changed')",
-              "except Exception as error:",
-              " print(type(error).__name__, error)",
-              "try:",
-              " import js",
-              " print('js available')",
-              "except ImportError:",
-              " print('js blocked')",
-              "try:",
-              " import socket",
-              " print('socket available')",
-              "except ImportError:",
-              " print('socket blocked')",
-              "print('python complete', end='')",
-            ].join("\n")
-          : scenario === "python-output-limit"
-            ? "print('x' * 65534 + '\\u2603', end='')"
-            : "while True:\n pass"
-      return [
-        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_python", function: { name: "python", arguments: JSON.stringify({ code }) } }] }, finish_reason: "tool_calls" }] })}\n\n`,
-      ]
-    }
-    if (requestNumber === 3 && scenario === "python")
-      return [
-        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_python_read", function: { name: "read", arguments: JSON.stringify({ filePath: "python-input.txt" }) } }] }, finish_reason: "tool_calls" }] })}\n\n`,
-      ]
-    const content =
-      scenario === "python"
-        ? "MicroPython execution complete."
-        : scenario === "python-timeout"
-          ? "Python timeout received."
-          : scenario === "python-output-limit"
-            ? "Python output limit received."
-          : "Recovered after Python cancellation."
-    return [`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] })}\n\n`]
   }
   if (scenario === "execute" || scenario === "execute-timeout" || scenario === "execute-cancel") {
     if (requestNumber === 1) {
@@ -201,14 +187,14 @@ function providerChunks(scenario: string, requestNumber: number) {
                 'await tools.write({ filePath: "cancelled-write.txt", content: "persisted\\n" })',
                 "while (true) {}",
               ].join("\n")
-          : [
-              "const [wrote] = await Promise.all([",
-              '  tools.write({ filePath: "answer.txt", content: "42\\n" }),',
-              '  tools.write({ filePath: "second.txt", content: "second\\n" }),',
-              "])",
-              'const read = await tools.read({ filePath: "answer.txt" })',
-              "return { answer: 6 * 7, wrote, read, fetch: typeof fetch, indexedDB: typeof indexedDB, self: typeof self }",
-            ].join("\n")
+            : [
+                "const [wrote] = await Promise.all([",
+                '  tools.write({ filePath: "answer.txt", content: "42\\n" }),',
+                '  tools.write({ filePath: "second.txt", content: "second\\n" }),',
+                "])",
+                'const read = await tools.read({ filePath: "answer.txt" })',
+                "return { answer: 6 * 7, wrote, read, fetch: typeof fetch, indexedDB: typeof indexedDB, self: typeof self }",
+              ].join("\n")
       return [
         `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_execute", function: { name: "execute", arguments: JSON.stringify({ code }) } }] }, finish_reason: "tool_calls" }] })}\n\n`,
       ]

@@ -1,33 +1,24 @@
-import type { PythonExecutionOptions, PythonExecutionResult } from "./python-protocol"
-import { boundPythonText, pythonLimits, pythonUtf8Bytes } from "./python-protocol"
-import { selectPythonSnapshot } from "./python-snapshot"
 import { searchRipgrepSnapshot, type RipgrepExecutor } from "./ripgrep"
+import { wasiLimits, wasiUtf8Bytes } from "./wasi-protocol"
 import { normalizeWorkspacePath } from "./workspace"
 
-export type BrowserCommandRequestV1 =
-  | {
-      version: 1
-      command: "python"
-      script: string
-      args: string[]
-    }
-  | {
-      version: 1
-      command: "rg"
-      pattern: string
-      paths: string[]
-      options: {
-        caseMode: "sensitive" | "insensitive" | "smart"
-        fixedStrings: boolean
-        wordRegexp: boolean
-        lineRegexp: boolean
-        maxCount: number | null
-      }
-    }
+export type BrowserCommandRequestV1 = {
+  version: 1
+  command: "rg"
+  pattern: string
+  paths: string[]
+  options: {
+    caseMode: "sensitive" | "insensitive" | "smart"
+    fixedStrings: boolean
+    wordRegexp: boolean
+    lineRegexp: boolean
+    maxCount: number | null
+  }
+}
 
 export type BrowserCommandResultV1 = {
   version: 1
-  command: BrowserCommandRequestV1["command"]
+  command: "rg"
   exitCode: number
   stdout: string
   stderr: string
@@ -41,7 +32,6 @@ export type BrowserCommandFile = {
 }
 
 export type BrowserCommandExecutors = {
-  executePython(options: PythonExecutionOptions): Promise<PythonExecutionResult>
   executeRipgrep: RipgrepExecutor
 }
 
@@ -52,25 +42,23 @@ export class BrowserCommandInputError extends Error {
 export function parseBrowserCommandRequestV1(value: unknown): BrowserCommandRequestV1 {
   const input = requireRecord(value, "Browser command request must be a JSON object")
   if (input.version !== 1) throw new BrowserCommandInputError("Unsupported browser command version")
-  if (input.command === "python") return parsePythonRequest(input)
   if (input.command === "rg") return parseRipgrepRequest(input)
-  throw new BrowserCommandInputError("Browser command must be python or rg")
+  throw new BrowserCommandInputError("Browser command must be rg")
 }
 
 export function parseBrowserCommandResultV1(value: unknown): BrowserCommandResultV1 {
   const result = requireRecord(value, "Browser command returned an invalid result")
   requireKeys(result, ["version", "command", "exitCode", "stdout", "stderr", "truncated"])
-  if (result.version !== 1 || (result.command !== "python" && result.command !== "rg"))
-    throw new Error("Browser command returned an invalid result")
+  if (result.version !== 1 || result.command !== "rg") throw new Error("Browser command returned an invalid result")
   if (!Number.isSafeInteger(result.exitCode) || Number(result.exitCode) < 0 || Number(result.exitCode) > 255)
     throw new Error("Browser command returned an invalid exit code")
   if (typeof result.stdout !== "string" || typeof result.stderr !== "string" || typeof result.truncated !== "boolean")
     throw new Error("Browser command returned invalid output")
-  if (pythonUtf8Bytes(result.stdout) > 256 * 1024 || pythonUtf8Bytes(result.stderr) > 64 * 1024)
+  if (wasiUtf8Bytes(result.stdout) > wasiLimits.stdoutBytes || wasiUtf8Bytes(result.stderr) > wasiLimits.stderrBytes)
     throw new Error("Browser command returned oversized output")
   return {
     version: 1,
-    command: result.command,
+    command: "rg",
     exitCode: Number(result.exitCode),
     stdout: result.stdout,
     stderr: result.stderr,
@@ -86,34 +74,16 @@ export async function executeBrowserCommandV1(
 ): Promise<BrowserCommandResultV1> {
   const input = parseBrowserCommandRequestV1(value)
   if (signal.aborted) throw new DOMException("The operation was aborted", "AbortError")
-  if (input.command === "python") return executePythonFile(input, files, executors.executePython, signal)
   return executeRipgrep(input, files, executors.executeRipgrep, signal)
 }
 
-function parsePythonRequest(input: Record<string, unknown>): Extract<BrowserCommandRequestV1, { command: "python" }> {
-  requireKeys(input, ["version", "command", "script", "args"])
-  if (typeof input.script !== "string") throw new BrowserCommandInputError("Python script must be a workspace path")
-  const script = commandPath(input.script)
-  if (!script || !script.endsWith(".py")) throw new BrowserCommandInputError("Python command requires a .py workspace file")
-  const args = stringArray(input.args, "Python arguments", 32)
-  let aggregate = 0
-  args.forEach((argument) => {
-    const bytes = validString(argument, "Python argument", 4 * 1024, true)
-    aggregate += bytes + 1
-  })
-  if (aggregate > 16 * 1024) throw new BrowserCommandInputError("Python arguments exceed 16 KiB in aggregate")
-  if (pythonUtf8Bytes(pythonFileLauncher(script, args)) > pythonLimits.sourceBytes)
-    throw new BrowserCommandInputError("Python command launcher exceeds the 64 KiB browser limit")
-  return { version: 1, command: "python", script, args }
-}
-
-function parseRipgrepRequest(input: Record<string, unknown>): Extract<BrowserCommandRequestV1, { command: "rg" }> {
+function parseRipgrepRequest(input: Record<string, unknown>): BrowserCommandRequestV1 {
   requireKeys(input, ["version", "command", "pattern", "paths", "options"])
   if (typeof input.pattern !== "string") throw new BrowserCommandInputError("ripgrep pattern must be a string")
   validString(input.pattern, "ripgrep pattern", 4 * 1024, false)
   const paths = stringArray(input.paths, "ripgrep paths", 16).map(commandPath)
   if (new Set(paths).size !== paths.length) throw new BrowserCommandInputError("ripgrep paths must be unique")
-  const pathBytes = paths.reduce((total, path) => total + pythonUtf8Bytes(path) + 1, 0)
+  const pathBytes = paths.reduce((total, path) => total + wasiUtf8Bytes(path) + 1, 0)
   if (pathBytes > 16 * 1024) throw new BrowserCommandInputError("ripgrep paths exceed 16 KiB in aggregate")
   const options = requireRecord(input.options, "ripgrep options must be a JSON object")
   requireKeys(options, ["caseMode", "fixedStrings", "wordRegexp", "lineRegexp", "maxCount"])
@@ -147,58 +117,14 @@ function parseRipgrepRequest(input: Record<string, unknown>): Extract<BrowserCom
   }
 }
 
-async function executePythonFile(
-  input: Extract<BrowserCommandRequestV1, { command: "python" }>,
-  files: readonly BrowserCommandFile[],
-  execute: BrowserCommandExecutors["executePython"],
-  signal: AbortSignal,
-): Promise<BrowserCommandResultV1> {
-  const file = files.find((candidate) => candidate.path === input.script)
-  if (!file) return commandFailure("python", 2, `Python script not found: ${input.script}`)
-  if (file.binary) return commandFailure("python", 2, `Python script is not UTF-8 text: ${input.script}`)
-  if (file.data.byteLength > pythonLimits.sourceBytes)
-    return commandFailure("python", 2, `Python script exceeds 64 KiB: ${input.script}`)
-  const snapshot = selectPythonSnapshot(files, file)
-  try {
-    const result = await execute({
-      code: pythonFileLauncher(input.script, input.args),
-      files: snapshot.files.map((candidate) => ({ path: candidate.path, data: candidate.data })),
-      signal,
-    })
-    const stderr = commandStderr(result.ok ? result.stderr : result.stderr || result.error, snapshot.warning)
-    if (result.ok)
-      return {
-        version: 1,
-        command: "python",
-        exitCode: result.exitCode,
-        stdout: result.stdout,
-        stderr: stderr.value,
-        truncated: result.truncated || stderr.truncated,
-      }
-    return {
-      version: 1,
-      command: "python",
-      exitCode: result.exitCode,
-      stdout: result.stdout,
-      stderr: stderr.value,
-      truncated: result.truncated || stderr.truncated,
-    }
-  } catch (error) {
-    if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error
-    if (error instanceof Error && error.message.startsWith("Python execution exceeded"))
-      return commandFailure("python", 124, error.message)
-    throw error
-  }
-}
-
 async function executeRipgrep(
-  input: Extract<BrowserCommandRequestV1, { command: "rg" }>,
+  input: BrowserCommandRequestV1,
   files: readonly BrowserCommandFile[],
   execute: RipgrepExecutor,
   signal: AbortSignal,
 ): Promise<BrowserCommandResultV1> {
   const selected = selectRipgrepFiles(files, input.paths)
-  if ("error" in selected) return commandFailure("rg", 2, selected.error)
+  if ("error" in selected) return commandFailure(2, selected.error)
   try {
     const result = await searchRipgrepSnapshot({
       pattern: input.pattern,
@@ -232,7 +158,7 @@ async function executeRipgrep(
   } catch (error) {
     if (signal.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error
     if (error instanceof Error && error.message.startsWith("WASI execution exceeded"))
-      return commandFailure("rg", 124, error.message)
+      return commandFailure(124, error.message)
     throw error
   }
 }
@@ -255,38 +181,19 @@ function selectRipgrepFiles(
   return { files: files.filter((file) => selected.has(file.path)) }
 }
 
-function pythonFileLauncher(script: string, args: readonly string[]) {
-  const absolute = `/workspace/${script}`
-  const directory = absolute.slice(0, absolute.lastIndexOf("/"))
-  return [
-    "import sys",
-    `__opencode_file = ${JSON.stringify(absolute)}`,
-    `__opencode_dir = ${JSON.stringify(directory)}`,
-    "sys.argv.clear()",
-    `sys.argv.extend(${JSON.stringify([absolute, ...args])})`,
-    "if sys.path:",
-    "    sys.path[0] = __opencode_dir",
-    "else:",
-    "    sys.path.append(__opencode_dir)",
-    '__name__ = "__main__"',
-    "__file__ = __opencode_file",
-    "__package__ = None",
-    "__cached__ = None",
-    `with open(${JSON.stringify(script)}, "r") as __opencode_stream:`,
-    "    __opencode_source = __opencode_stream.read()",
-    'if __opencode_source.startswith("\\ufeff"):',
-    "    __opencode_source = __opencode_source[1:]",
-    'exec(compile(__opencode_source, __opencode_file, "exec"), globals())',
-  ].join("\n")
-}
-
-function commandFailure(command: BrowserCommandResultV1["command"], exitCode: number, stderr: string) {
-  return { version: 1 as const, command, exitCode, stdout: "", stderr, truncated: false }
+function commandFailure(exitCode: number, stderr: string): BrowserCommandResultV1 {
+  return { version: 1, command: "rg", exitCode, stdout: "", stderr, truncated: false }
 }
 
 function commandStderr(stderr: string, warning: string) {
   const combined = !warning ? stderr : !stderr ? warning : `${warning}\n${stderr}`
-  return boundPythonText(combined, 64 * 1024)
+  const bytes = new TextEncoder().encode(combined)
+  if (bytes.byteLength <= wasiLimits.stderrBytes) return { value: combined, truncated: false }
+  const marker = "\n... output truncated ..."
+  const decoded = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+    bytes.slice(0, wasiLimits.stderrBytes - wasiUtf8Bytes(marker)),
+  )
+  return { value: `${decoded.endsWith("\uFFFD") ? decoded.slice(0, -1) : decoded}${marker}`, truncated: true }
 }
 
 function commandPath(value: string) {
@@ -299,7 +206,11 @@ function commandPath(value: string) {
 }
 
 function stringArray(value: unknown, name: string, maximum: number) {
-  if (!Array.isArray(value) || Object.keys(value).length !== value.length || value.some((item) => typeof item !== "string"))
+  if (
+    !Array.isArray(value) ||
+    Object.keys(value).length !== value.length ||
+    value.some((item) => typeof item !== "string")
+  )
     throw new BrowserCommandInputError(`${name} must be a string array`)
   if (value.length > maximum) throw new BrowserCommandInputError(`${name} accepts at most ${maximum} entries`)
   return [...value] as string[]

@@ -10,7 +10,7 @@ export function browserCommandCommands(api: TuiPluginApi): TuiCommand[] {
   return [
     {
       title: "Run read-only browser command",
-      description: "Run a workspace Python file or constrained ripgrep search",
+      description: "Run a constrained ripgrep workspace search",
       category: "Browser",
       value: "browser.command.run",
       slash: { name: "command" },
@@ -26,10 +26,9 @@ function showCommandPrompt(api: TuiPluginApi, dialog: TuiDialogStack, value = ""
     <api.ui.DialogPrompt
       title="Read-only browser command"
       value={value}
-      placeholder='python scripts/check.py "argument"'
+      placeholder='rg -i "needle" src'
       description={() => (
         <box gap={1}>
-          <text fg={api.theme.current.textMuted}>python &lt;workspace-file.py&gt; [args...]</text>
           <text fg={api.theme.current.textMuted}>rg [-i|-s|-S] [-F] [-w|-x] [-m count] pattern [path...]</text>
         </box>
       )}

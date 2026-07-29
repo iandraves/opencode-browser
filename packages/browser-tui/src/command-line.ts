@@ -2,11 +2,9 @@ import { parseBrowserCommandRequestV1, type BrowserCommandRequestV1 } from "./ru
 
 export function parseBrowserCommandLine(value: string): BrowserCommandRequestV1 {
   const tokens = commandTokens(value)
-  if (!tokens.length) throw new Error("Enter python or rg followed by its arguments")
-  if (tokens[0] === "python")
-    return parseBrowserCommandRequestV1({ version: 1, command: "python", script: tokens[1], args: tokens.slice(2) })
+  if (!tokens.length) throw new Error("Enter rg followed by a pattern and optional paths")
   if (tokens[0] === "rg") return ripgrepRequest(tokens.slice(1))
-  throw new Error("Browser command must be python or rg")
+  throw new Error("Browser command must be rg")
 }
 
 function ripgrepRequest(tokens: string[]) {

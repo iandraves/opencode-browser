@@ -1,8 +1,6 @@
 import type { Agent } from "@opencode-ai/sdk/v2/client"
 import type { JavaScriptExecutionOptions, JavaScriptExecutionResult, JavaScriptToolCall } from "./javascript-protocol"
 import type { ProviderTool } from "./provider"
-import type { PythonExecutionOptions, PythonExecutionResult } from "./python-protocol"
-import { selectPythonSnapshot } from "./python-snapshot"
 import { searchRipgrepSnapshot } from "./ripgrep"
 import type { WasiExecutionOptions, WasiExecutionResult } from "./wasi-protocol"
 import { searchWeb } from "./web-search"
@@ -15,7 +13,6 @@ import {
 } from "./workspace"
 
 type WasiExecutor = (options: WasiExecutionOptions) => Promise<WasiExecutionResult>
-type PythonExecutor = (options: PythonExecutionOptions) => Promise<PythonExecutionResult>
 
 type WorkspaceStore = {
   workspaceFiles(): WorkspaceFile[]
@@ -43,7 +40,6 @@ export type BrowserToolContext = {
   runTool(name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<BrowserToolResult>
   updateMetadata(metadata: Record<string, unknown>): void | Promise<void>
   captureFile?(filePath: string): void
-  executePython?: PythonExecutor
   executeWasi?: WasiExecutor
 }
 
@@ -88,7 +84,6 @@ export const browserAgents: BrowserAgent[] = [
       { permission: "grep", pattern: "*", action: "allow" },
       { permission: "websearch", pattern: "*", action: "allow" },
       { permission: "execute", pattern: "*", action: "allow" },
-      { permission: "python", pattern: "*", action: "allow" },
     ],
     options: {},
   },
@@ -214,30 +209,11 @@ export const browserTools: ProviderTool[] = [
       additionalProperties: false,
     },
   },
-  {
-    name: "python",
-    description:
-      "Run one MicroPython 1.28 script in a fresh isolated worker over a read-only snapshot of /workspace. Snapshot files that cannot be represented safely are omitted and reported. The current directory is /workspace. Use print(...) for results. Browser and JavaScript APIs, tool calls, network access, package installation, stdin, and persistent filesystem writes are unavailable.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        code: {
-          type: "string",
-          maxLength: 65_536,
-          description: "MicroPython source, limited to 64 KiB of UTF-8.",
-        },
-      },
-      required: ["code"],
-      additionalProperties: false,
-    },
-  },
 ]
 
 export function browserToolsForAgent(agent: BrowserAgentName) {
   if (agent === "build") return browserTools
-  return browserTools.filter((tool) =>
-    ["read", "list", "glob", "grep", "websearch", "execute", "python"].includes(tool.name),
-  )
+  return browserTools.filter((tool) => ["read", "list", "glob", "grep", "websearch", "execute"].includes(tool.name))
 }
 
 export async function executeBrowserTool(
@@ -262,7 +238,6 @@ export async function executeBrowserTool(
   if (name === "delete") return remove(store, input, signal, captureFile)
   if (name === "websearch") return websearch(input, signal)
   if (name === "execute") return executeJavaScriptTool(agent, input, context)
-  if (name === "python") return executePythonTool(store, input, context)
   throw new Error(`Browser tool is not available: ${name}`)
 }
 
@@ -284,7 +259,7 @@ async function executeJavaScriptTool(
   await context.updateMetadata({ toolCalls: [] })
   const result = await context.executeJavaScript({
     code: requiredString(input, "code"),
-    tools: context.tools.filter((tool) => !["execute", "python", "websearch"].includes(tool.name)),
+    tools: context.tools.filter((tool) => !["execute", "websearch"].includes(tool.name)),
     signal: context.signal,
     runTool: async (name, toolInput, signal) => (await context.runTool(name, toolInput, signal)).output,
     onToolCalls: (toolCalls: JavaScriptToolCall[]) => context.updateMetadata({ toolCalls }),
@@ -299,42 +274,6 @@ async function executeJavaScriptTool(
     output: result.output,
     title: "execute",
     metadata: { toolCalls: result.toolCalls, ...(result.truncated ? { truncated: true } : {}) },
-  }
-}
-
-async function executePythonTool(
-  store: WorkspaceStore,
-  input: Record<string, unknown>,
-  context?: BrowserToolContext,
-): Promise<BrowserToolResult> {
-  if (!context?.executePython) throw new Error("Python execution is not available outside the browser runtime")
-  requireInputKeys(input, ["code"])
-  const snapshot = selectPythonSnapshot(store.workspaceFilesBytes())
-  const bytes = snapshot.files.reduce((total, file) => total + file.data.byteLength, 0)
-  const metadata = {
-    runtime: "micropython",
-    version: "1.28.0",
-    files: snapshot.files.length,
-    bytes,
-    ...(snapshot.omitted ? { omittedFiles: snapshot.omitted } : {}),
-  }
-  const result = await context.executePython({
-    code: requiredString(input, "code", true),
-    files: snapshot.files,
-    signal: context.signal,
-  })
-  if (!result.ok)
-    throw new BrowserToolError(
-      [snapshot.warning, result.stdout ? `stdout:\n${result.stdout}` : "", result.error].filter(Boolean).join("\n"),
-      { ...metadata, error: true, ...(result.truncated ? { truncated: true } : {}) },
-    )
-  const output = result.stderr
-    ? `${result.stdout}${result.stdout && !result.stdout.endsWith("\n") ? "\n" : ""}stderr:\n${result.stderr}`
-    : result.stdout || "Python completed without output"
-  return {
-    output: [snapshot.warning, output].filter(Boolean).join("\n"),
-    title: "python",
-    metadata: { ...metadata, ...(result.truncated ? { truncated: true } : {}) },
   }
 }
 
@@ -517,13 +456,6 @@ function requiredString(input: Record<string, unknown>, key: string, allowEmpty 
   const value = input[key]
   if (typeof value !== "string" || (!allowEmpty && !value)) throw new Error(`${key} must be a non-empty string`)
   return value
-}
-
-function requireInputKeys(input: Record<string, unknown>, expected: string[]) {
-  const keys = Object.keys(input).toSorted()
-  const allowed = expected.toSorted()
-  if (keys.length !== allowed.length || keys.some((key, index) => key !== allowed[index]))
-    throw new Error("Python tool input has unexpected fields")
 }
 
 function optionalInteger(input: Record<string, unknown>, key: string, fallback: number) {

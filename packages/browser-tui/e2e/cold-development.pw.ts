@@ -5,7 +5,6 @@ const documentKey = "opencode-cold-development-documents"
 
 for (const scenario of [
   { id: "execute", prompt: "Use confined execution", complete: "Confined execution complete." },
-  { id: "python", prompt: "Use isolated Python", complete: "MicroPython execution complete." },
 ]) {
   test(`cold ${scenario.id} does not reload the development page`, async ({ page }, testInfo) => {
     await page.route("https://models.dev/api.json", (route) =>

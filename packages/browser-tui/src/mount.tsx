@@ -102,6 +102,7 @@ await render(() => {
           cursorBlinking: true,
           interactivePermissions: false,
           nativeSelection: true,
+          fullSessionHistory: true,
         },
         system: {
           os: navigator.platform,

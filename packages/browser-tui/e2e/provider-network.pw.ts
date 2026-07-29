@@ -164,49 +164,23 @@ test("runs workspace tools through the confined JavaScript worker", async ({ pag
   expect(output).toContain("1: 42")
 })
 
-test("runs MicroPython over a fresh read-only workspace snapshot", async ({ page, browserName }, testInfo) => {
-  const micropythonRequests: string[] = []
-  page.on("request", (request) => {
-    if (/(?:^|\/)micropython(?:[-.]).*\.wasm(?:$|\?)/.test(new URL(request.url()).pathname))
-      micropythonRequests.push(request.url())
-  })
-  const run = `python-${browserName}-${testInfo.workerIndex}`
-  const prompt = await connect(page, "python", run)
-  await prompt.fill("Use isolated Python")
+test("continues tool turns until the provider stops", async ({ page, browserName }, testInfo) => {
+  const run = `unbounded-tools-${browserName}-${testInfo.workerIndex}`
+  const prompt = await connect(page, "unbounded-tools", run)
+  await prompt.fill("Continue through every required tool turn")
   await prompt.press("Enter")
-  await expect(page.getByText("MicroPython execution complete.", { exact: true })).toBeVisible({ timeout: 30_000 })
-  await expect(page.locator("#opencode")).toContainText("python-input.txt")
+  await expect(page.getByText("Completed 20 tool turns without a runtime cap.", { exact: true })).toBeVisible({
+    timeout: 30_000,
+  })
 
-  expect(micropythonRequests).toHaveLength(1)
-  expect(new URL(micropythonRequests[0]!).origin).toBe(applicationOrigin)
-  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
-    (response) =>
-      response.json() as Promise<
-        {
-          body: {
-            tools?: { function?: { name?: string; parameters?: Record<string, unknown> } }[]
-            messages?: { role?: string; content?: string }[]
-          }
-        }[]
-      >,
-  )
-  expect(entries).toHaveLength(4)
-  expect(entries[0]?.body.tools).toEqual(
+  const entries = await providerRequests(run)
+  expect(entries).toHaveLength(21)
+  expect(entries.at(-1)?.body.messages).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({
-        function: expect.objectContaining({
-          name: "python",
-          parameters: expect.objectContaining({
-            properties: expect.objectContaining({ code: expect.objectContaining({ maxLength: 65_536 }) }),
-          }),
-        }),
-      }),
+      expect.objectContaining({ role: "user", content: "Continue through every required tool turn" }),
     ]),
   )
-  const pythonOutput = entries[2]?.body.messages?.findLast((message) => message.role === "tool")?.content ?? ""
-  expect(pythonOutput).toBe("workspace snowman: \u2603\nOSError 30\njs blocked\nsocket blocked\npython complete")
-  const readOutput = entries[3]?.body.messages?.findLast((message) => message.role === "tool")?.content ?? ""
-  expect(readOutput).toBe("1: workspace snowman: \u2603\n2: ")
+  await expect(page.locator("#opencode")).not.toContainText("tool limit")
 })
 
 test("searches the workspace through nested ripgrep WASI", async ({ page, browserName }, testInfo) => {
@@ -227,11 +201,6 @@ test("searches the workspace through nested ripgrep WASI", async ({ page, browse
 
 test("searches the live web through the fixed bounded transport", async ({ page, browserName }, testInfo) => {
   const searches: { body: Record<string, unknown>; referer: string | null }[] = []
-  const micropythonRequests: string[] = []
-  page.on("request", (request) => {
-    if (/(?:^|\/)micropython(?:[-.]).*\.wasm(?:$|\?)/.test(new URL(request.url()).pathname))
-      micropythonRequests.push(request.url())
-  })
   await page.route("https://mcp.exa.ai/mcp", async (route) => {
     const request = route.request()
     const headers = {
@@ -286,9 +255,10 @@ test("searches the live web through the fixed bounded transport", async ({ page,
   expect(entries[0]?.body.tools).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ function: expect.objectContaining({ name: "websearch" }) }),
-      expect.objectContaining({ function: expect.objectContaining({ name: "python" }) }),
+      expect.objectContaining({ function: expect.objectContaining({ name: "write" }) }),
     ]),
   )
+  expect(entries[0]?.body.tools?.some((tool) => tool.function?.name === "python")).toBe(false)
   expect(entries[1]?.body.tools?.map((tool) => tool.function?.name).toSorted()).toEqual([
     "glob",
     "grep",
@@ -299,79 +269,19 @@ test("searches the live web through the fixed bounded transport", async ({ page,
     entries[1]?.body.messages?.filter((message) => message.role === "tool").map((message) => message.content) ?? []
   expect(outputs.some((output) => output?.includes("untrusted external content"))).toBe(true)
   expect(outputs.some((output) => output?.includes("https://example.com/browser-standards"))).toBe(true)
-  expect(outputs.some((output) => output?.includes("Browser tool is not enabled for this turn: python"))).toBe(true)
-  expect(micropythonRequests).toHaveLength(0)
+  expect(outputs.some((output) => output?.includes("Browser tool is not enabled for this turn: write"))).toBe(true)
 
   await prompt.fill("Continue without another search")
   await prompt.press("Enter")
   await expect.poll(async () => (await providerRequests(run)).length).toBe(3)
   const continued = await providerRequests(run)
   expect(continued[2]?.body.tools?.map((tool) => tool.function?.name)).toEqual(
-    expect.arrayContaining(["websearch", "python", "write"]),
+    expect.arrayContaining(["websearch", "write"]),
   )
   const continuedContext = continued[2]?.body.messages?.map((message) => message.content).join("\n") ?? ""
   expect(continuedContext).toContain("Prior web-assisted response omitted from later model context")
   expect(continuedContext).not.toContain("Browser standards result")
   expect(continuedContext).not.toContain("https://example.com/browser-standards")
-})
-
-test("terminates Python that exceeds the execution budget", async ({ page, browserName }, testInfo) => {
-  const run = `python-timeout-${browserName}-${testInfo.workerIndex}`
-  const prompt = await connect(page, "python-timeout", run)
-  await prompt.fill("Trigger bounded Python")
-  await prompt.press("Enter")
-  await expect(page.getByText("Python timeout received.", { exact: true })).toBeVisible({ timeout: 30_000 })
-
-  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
-    (response) => response.json() as Promise<{ body: { messages?: { role?: string; content?: string }[] } }[]>,
-  )
-  expect(entries).toHaveLength(2)
-  const output = entries[1]?.body.messages?.find((message) => message.role === "tool")?.content ?? ""
-  expect(output).toContain("Python execution exceeded the 4 second browser limit")
-})
-
-test("bounds Python output at a valid UTF-8 boundary", async ({ page, browserName }, testInfo) => {
-  const run = `python-output-${browserName}-${testInfo.workerIndex}`
-  const prompt = await connect(page, "python-output-limit", run)
-  await prompt.fill("Trigger bounded Python output")
-  await prompt.press("Enter")
-  await expect(page.getByText("Python output limit received.", { exact: true })).toBeVisible({ timeout: 30_000 })
-
-  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
-    (response) => response.json() as Promise<{ body: { messages?: { role?: string; content?: string }[] } }[]>,
-  )
-  expect(entries).toHaveLength(2)
-  const output = entries[1]?.body.messages?.find((message) => message.role === "tool")?.content ?? ""
-  expect(output).toContain("Python output exceeded the 64 KiB browser limit")
-  expect(output).not.toContain("not valid UTF-8")
-})
-
-test("cancels the Python worker with the provider turn", async ({ page, browserName }, testInfo) => {
-  const run = `python-cancel-${browserName}-${testInfo.workerIndex}`
-  const prompt = await connect(page, "python-cancel", run)
-  await prompt.fill("Start cancellable Python")
-  await prompt.press("Enter")
-  await expect(page.getByText("python", { exact: true }).last()).toBeVisible({ timeout: 15_000 })
-  await expect(page.getByText("interrupt", { exact: true })).toBeVisible()
-  await page.keyboard.press("Escape")
-  await expect(page.getByText("again to interrupt", { exact: true })).toBeVisible()
-  await page.keyboard.press("Escape")
-  await expect(page.getByText("interrupt", { exact: true })).toBeHidden({ timeout: 10_000 })
-  await page.waitForTimeout(500)
-  expect(
-    await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
-      (response) => response.json() as Promise<unknown[]>,
-    ),
-  ).toHaveLength(1)
-
-  await prompt.fill("Continue after cancellation")
-  await prompt.press("Enter")
-  await expect(page.getByText("Recovered after Python cancellation.", { exact: true })).toBeVisible({ timeout: 20_000 })
-  const entries = await fetch(`${providerOrigin}/requests?run=${encodeURIComponent(run)}`).then(
-    (response) => response.json() as Promise<{ body: { messages?: { role?: string }[] } }[]>,
-  )
-  expect(entries).toHaveLength(2)
-  expect(entries[1]?.body.messages?.some((message) => message.role === "tool")).toBe(false)
 })
 
 test("terminates JavaScript that exceeds the execution budget", async ({ page, browserName }, testInfo) => {

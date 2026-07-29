@@ -31,7 +31,6 @@ export default defineConfig(({ command }) => ({
       "src/mount.tsx",
       "src/runtime/runtime.worker.ts",
       "src/runtime/javascript.worker.ts",
-      "src/runtime/python.worker.ts",
       "src/runtime/wasi.worker.ts",
     ],
     // The shared TUI stays unbundled, so its bare dependencies must cross that scan boundary explicitly.
@@ -58,15 +57,11 @@ export default defineConfig(({ command }) => ({
     alias: [
       {
         find: /^\.\/runtime\/wasi-test-entry$/,
-        replacement: source(
-          wasiSmokeTest ? "./src/runtime/wasi-test-entry.ts" : "./src/runtime/wasi-test-disabled.ts",
-        ),
+        replacement: source(wasiSmokeTest ? "./src/runtime/wasi-test-entry.ts" : "./src/runtime/wasi-test-disabled.ts"),
       },
       {
         find: /^\.\/wasi-modules$/,
-        replacement: source(
-          wasiSmokeTest ? "./src/runtime/wasi-modules-test.ts" : "./src/runtime/wasi-modules.ts",
-        ),
+        replacement: source(wasiSmokeTest ? "./src/runtime/wasi-modules-test.ts" : "./src/runtime/wasi-modules.ts"),
       },
       { find: /^@opentui\/core\/testing$/, replacement: source("./src/renderer/testing.ts") },
       { find: /^@opentui\/core$/, replacement: source("./src/renderer/core-next.ts") },

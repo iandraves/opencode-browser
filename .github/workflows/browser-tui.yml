@@ -40,21 +40,6 @@ jobs:
           bun run build:wasi-ripgrep
           git diff --exit-code -- src/runtime/fixtures/ripgrep.wasm public/THIRD_PARTY_NOTICES.txt
 
-      - name: Rebuild pinned MicroPython runtime
-        working-directory: packages/browser-tui
-        run: |
-          emsdk="$RUNNER_TEMP/emsdk"
-          git init --quiet "$emsdk"
-          git -C "$emsdk" remote add origin https://github.com/emscripten-core/emsdk.git
-          git -C "$emsdk" fetch --quiet --depth 1 origin c0bb220cb6e6f4e0fabb6f6db9efd53390ef5e56
-          git -C "$emsdk" checkout --quiet --detach FETCH_HEAD
-          "$emsdk/emsdk" install 4.0.23
-          "$emsdk/emsdk" activate 4.0.23
-          source "$emsdk/emsdk_env.sh"
-          git ls-files --error-unmatch src/runtime/fixtures/micropython.mjs src/runtime/fixtures/micropython.wasm public/THIRD_PARTY_NOTICES.txt
-          bun run build:micropython
-          git diff --exit-code -- src/runtime/fixtures/micropython.mjs src/runtime/fixtures/micropython.wasm public/THIRD_PARTY_NOTICES.txt
-
       - name: Typecheck browser TUI
         working-directory: packages/browser-tui
         run: bun typecheck

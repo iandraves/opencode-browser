@@ -154,6 +154,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                   cursorBlinking: false,
                   interactivePermissions: true,
                   nativeSelection: false,
+                  fullSessionHistory: false,
                 },
                 system: {
                   os: describeOS(),

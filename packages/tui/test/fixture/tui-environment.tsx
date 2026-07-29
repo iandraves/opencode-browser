@@ -24,6 +24,7 @@ const host: TuiHost = {
     cursorBlinking: false,
     interactivePermissions: true,
     nativeSelection: false,
+    fullSessionHistory: false,
   },
   system: { os: "test", terminal: "test" },
   openUrl() {},

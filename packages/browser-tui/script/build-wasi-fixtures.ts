@@ -1,12 +1,7 @@
 import wabt from "wabt"
-import { micropythonFixture } from "../src/runtime/fixtures/micropython-metadata"
 import { ripgrepFixture } from "../src/runtime/fixtures/ripgrep-metadata"
 import { wasiSmokeFixture } from "../src/runtime/fixtures/wasi-smoke-metadata"
-import {
-  assertWasiMemoryPolicy,
-  assertWasiTablePolicy,
-  verifyWasiModuleBytes,
-} from "../src/runtime/wasi-boundary"
+import { assertWasiMemoryPolicy, assertWasiTablePolicy, verifyWasiModuleBytes } from "../src/runtime/wasi-boundary"
 
 const source = new URL("../src/runtime/fixtures/wasi-smoke.wat", import.meta.url)
 const output = new URL("../src/runtime/fixtures/wasi-smoke.wasm", import.meta.url)
@@ -64,52 +59,3 @@ const ripgrepImports = WebAssembly.Module.imports(new WebAssembly.Module(ripgrep
 if (JSON.stringify(ripgrepImports) !== JSON.stringify(ripgrepFixture.allowedImports))
   throw new Error(`Unexpected ripgrep WASI imports: ${JSON.stringify(ripgrepImports)}`)
 console.log(`Audited ripgrep.wasm (${ripgrep.byteLength} bytes, sha256 ${ripgrepFixture.sha256})`)
-
-const micropythonMjs = new Uint8Array(
-  await Bun.file(new URL("../src/runtime/fixtures/micropython.mjs", import.meta.url)).arrayBuffer(),
-)
-const micropythonMjsHash = new Bun.CryptoHasher("sha256").update(micropythonMjs).digest("hex")
-if (
-  micropythonMjs.byteLength !== micropythonFixture.mjs.byteLength ||
-  micropythonMjsHash !== micropythonFixture.mjs.sha256
-)
-  throw new Error(
-    `MicroPython MJS audit mismatch: byteLength=${micropythonMjs.byteLength}, sha256=${micropythonMjsHash}. ` +
-      "Rebuild and review the generated glue, then update micropython-metadata.ts intentionally.",
-  )
-const micropythonGlue = new TextDecoder().decode(micropythonMjs)
-if (["eval(", "new Function", "WebSocket", "indexedDB", "importScripts"].some((value) => micropythonGlue.includes(value)))
-  throw new Error("MicroPython MJS contains an unreviewed dynamic or browser capability")
-if (
-  !micropythonGlue.includes("var ENVIRONMENT_IS_WORKER = true;") ||
-  !micropythonGlue.includes("if (Module['wasmBinary']) wasmBinary = Module['wasmBinary'];")
-)
-  throw new Error("MicroPython MJS no longer has the reviewed worker-only injected-Wasm loader")
-
-const micropythonWasm = new Uint8Array(
-  await Bun.file(new URL("../src/runtime/fixtures/micropython.wasm", import.meta.url)).arrayBuffer(),
-)
-const micropythonText = new TextDecoder("latin1").decode(micropythonWasm)
-if (["/var/folders/", "/private/var/folders/", "/home/runner/", "/Users/"].some((path) => micropythonText.includes(path)))
-  throw new Error("MicroPython Wasm contains an unremapped host build path")
-await verifyWasiModuleBytes(micropythonWasm, micropythonFixture.wasm)
-assertWasiMemoryPolicy(micropythonWasm, micropythonFixture.wasm.memory)
-assertWasiTablePolicy(micropythonWasm, micropythonFixture.wasm.tables)
-const micropythonModule = new WebAssembly.Module(micropythonWasm)
-const micropythonImports = WebAssembly.Module.imports(micropythonModule).map((item) => ({
-  module: item.module,
-  name: item.name,
-  kind: item.kind,
-}))
-if (JSON.stringify(micropythonImports) !== JSON.stringify(micropythonFixture.wasm.allowedImports))
-  throw new Error(`Unexpected MicroPython Wasm imports: ${JSON.stringify(micropythonImports)}`)
-const micropythonExports = WebAssembly.Module.exports(micropythonModule).map((item) => ({
-  name: item.name,
-  kind: item.kind,
-}))
-if (JSON.stringify(micropythonExports) !== JSON.stringify(micropythonFixture.wasm.exports))
-  throw new Error(`Unexpected MicroPython Wasm exports: ${JSON.stringify(micropythonExports)}`)
-console.log(
-  `Audited MicroPython MJS/Wasm (${micropythonMjs.byteLength}/${micropythonWasm.byteLength} bytes, ` +
-    `sha256 ${micropythonFixture.mjs.sha256}/${micropythonFixture.wasm.sha256})`,
-)

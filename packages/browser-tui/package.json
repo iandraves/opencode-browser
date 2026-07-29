@@ -8,7 +8,6 @@
   "scripts": {
     "build:wasi-fixtures": "bun run script/build-wasi-fixtures.ts",
     "build:wasi-ripgrep": "bash script/build-ripgrep-wasi.sh",
-    "build:micropython": "bash script/build-micropython-wasm.sh && bun run script/build-micropython-notices.ts",
     "audit:production": "bun run script/audit-production.ts",
     "predev": "bun run build:wasi-fixtures",
     "dev": "vite",

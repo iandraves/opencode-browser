@@ -71,6 +71,7 @@ function parse(tip: string): TipPart[] {
 
 const NO_MODELS_TIP = "Run {highlight}/connect{/highlight} to add an AI provider and start coding"
 const NO_MODELS_PARTS = parse(NO_MODELS_TIP)
+const PYTHON_TOOL_TIP = "Tool definitions can invoke scripts written in Python, Go, etc"
 
 function shortcutText(value: string) {
   return `{highlight}${value}{/highlight}`
@@ -136,7 +137,10 @@ export function Tips(props: { api: TuiPluginApi; connected?: boolean }) {
   }
   const tip = createMemo(() => {
     if (props.connected === false) return NO_MODELS_TIP
-    const tips = [...TIPS, host.suspendTerminal ? TERMINAL_SUSPEND_TIP : INPUT_UNDO_TIP].flatMap((item) => {
+    const tips = [
+      ...TIPS.filter((item) => host.capabilities.shell || item !== PYTHON_TOOL_TIP),
+      host.suspendTerminal ? TERMINAL_SUSPEND_TIP : INPUT_UNDO_TIP,
+    ].flatMap((item) => {
       const value = typeof item === "string" ? item : item(shortcuts)
       return value ? [value] : []
     })
@@ -232,7 +236,7 @@ const TIPS: Tip[] = [
   "Define custom formatter commands with file extensions in config",
   'Set {highlight}"lsp": true{/highlight} to enable built-in LSP code analysis',
   "Create {highlight}.ts{/highlight} files in {highlight}.opencode/tools/{/highlight} to define new LLM tools",
-  "Tool definitions can invoke scripts written in Python, Go, etc",
+  PYTHON_TOOL_TIP,
   "Add {highlight}.ts{/highlight} files to {highlight}.opencode/plugins/{/highlight} for event hooks",
   "Use plugins to send OS notifications when sessions complete",
   "Create a plugin to prevent OpenCode from reading sensitive files",

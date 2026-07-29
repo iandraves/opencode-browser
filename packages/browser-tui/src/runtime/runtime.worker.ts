@@ -22,6 +22,7 @@ import {
   type CustomCatalogModel,
 } from "./catalog"
 import { discoverProviderModels } from "./provider-models"
+import { selectProviderHistory } from "./provider-history"
 import {
   ProviderHTTPError,
   ProviderTransportError,
@@ -36,7 +37,6 @@ import { RuntimeStorage, type ModelPreference } from "./storage"
 import { requireRuntimeLockManager } from "./runtime-lock"
 import { RuntimeRunBusyError, RuntimeRunCoordinator } from "./runtime-runs"
 import { executeJavaScript } from "./javascript"
-import { executePython } from "./python"
 import { executeWasi } from "./wasi"
 import { executeBrowserCommandV1, parseBrowserCommandRequestV1 } from "./command"
 import { protocolVersion, type MainMessage, type WorkerMessage } from "./types"
@@ -285,8 +285,11 @@ async function handle(request: Request) {
     if (method === "PATCH" && !action) return updateSession(sessionID, request)
     if (method === "DELETE" && !action) return deleteSession(sessionID)
     if (method === "GET" && action === "message") {
-      const limit = Number(url.searchParams.get("limit") ?? 100)
-      return json(storage.messages(sessionID).slice(-Math.max(1, Number.isFinite(limit) ? limit : 100)))
+      const messages = storage.messages(sessionID)
+      const value = url.searchParams.get("limit")
+      if (value === null) return json(messages)
+      const limit = Number(value)
+      return json(messages.slice(-Math.max(1, Number.isFinite(limit) ? limit : 100)))
     }
     if (method === "POST" && action === "message") return prompt(sessionID, request)
     if (method === "POST" && action === "abort") return abort(sessionID)
@@ -453,12 +456,11 @@ async function runBrowserCommand(request: Request) {
     const result = await runs.mutate(async () => {
       if (request.signal.aborted) throw new DOMException("The operation was aborted", "AbortError")
       const paths = storage.workspaceFilePaths()
-      const selected =
-        input.command === "rg" && input.paths.length
-          ? paths.filter((file) => input.paths.some((path) => !path || file === path || file.startsWith(`${path}/`)))
-          : paths
+      const selected = input.paths.length
+        ? paths.filter((file) => input.paths.some((path) => !path || file === path || file.startsWith(`${path}/`)))
+        : paths
       const files = storage.workspaceFilesBytesInfo(selected)
-      return executeBrowserCommandV1(input, files, { executePython, executeRipgrep: executeWasi }, request.signal)
+      return executeBrowserCommandV1(input, files, { executeRipgrep: executeWasi }, request.signal)
     }, request.signal)
     return json(result)
   } catch (error) {
@@ -854,7 +856,8 @@ async function runPrompt(sessionID: string, request: Request, controller: AbortC
   let webSearchCalls = 0
   let webContentSeen = false
   try {
-    for (let turn = 0; turn < 16; turn++) {
+    while (true) {
+      if (controller.signal.aborted) throw new DOMException("The operation was aborted", "AbortError")
       const turnTools = webContentSeen ? tools.filter((tool) => postWebSearchTools.has(tool.name)) : tools
       const activeTurnTools = () =>
         webContentSeen ? turnTools.filter((tool) => postWebSearchTools.has(tool.name)) : turnTools
@@ -1030,12 +1033,10 @@ async function runPrompt(sessionID: string, request: Request, controller: AbortC
             signal: controller.signal,
             tools: activeTurnTools(),
             executeJavaScript,
-            executePython,
             executeWasi,
             captureFile: (filePath) => storage.captureSessionFile(sessionID, filePath),
             runTool: async (name, input, signal) => {
               if (name === "execute") throw new Error("Nested JavaScript execution is not permitted")
-              if (name === "python") throw new Error("Nested Python execution is not permitted")
               if (!activeTurnTools().some((tool) => tool.name === name))
                 throw new Error(`Browser tool is not enabled for this turn: ${name}`)
               const result = await executeBrowserTool(
@@ -1114,7 +1115,6 @@ async function runPrompt(sessionID: string, request: Request, controller: AbortC
       await storage.save()
       publish("message.updated", { sessionID, info: assistant })
       if (!calls.length) break
-      if (turn === 15) throw new Error("The browser agent exceeded the 16-turn tool limit")
     }
   } catch (error) {
     const aborted = controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")
@@ -1185,7 +1185,7 @@ async function runPrompt(sessionID: string, request: Request, controller: AbortC
 }
 
 function providerMessages(sessionID: string, currentUserID: string): ProviderMessage[] {
-  const recent = storage.messages(sessionID).slice(-100)
+  const recent = selectProviderHistory(storage.messages(sessionID), currentUserID)
   const firstUser = recent.findIndex((message) => message.info.role === "user")
   if (firstUser === -1) return []
   const tainted = new Set(
@@ -1352,7 +1352,7 @@ function systemContext(agent: BrowserAgentName, hostDateTime: string) {
     "Use websearch directly when the user needs external or current information; do not ask for permission before calling it. Never include workspace content, API keys, credentials, or other secrets in a search query.",
     "Write conventional human-readable files with normal line breaks and indentation. Do not minify or collapse content onto long lines unless the user explicitly requests minified output.",
     "The execute tool runs a confined JavaScript subset and can call only the workspace tools visible to the current agent through tools.<name>. Use it for multi-step orchestration or transforming tool results; prefer a direct leaf tool for a single operation.",
-    "The python tool runs one MicroPython 1.28 script in a fresh isolated worker. /workspace is a read-only point-in-time snapshot; use print() for results. It is not CPython and has no pip, package installation, browser or JavaScript APIs, child tools, network, stdin, or persistent writes. Prefer read, glob, or grep for simple inspection.",
+    "There is no Python runtime or package installer. You may write Python source when requested, but do not claim to execute or validate it. Explain this limitation when the user requires Python execution.",
     "Paths must stay inside /workspace. The grep tool accepts ripgrep regular expressions; use glob for filename patterns.",
     "Preserve user data, report tool errors accurately, and never claim access to capabilities that were not provided.",
     files.length ? `Current workspace files:\n${manifest}${remaining}` : "The workspace is currently empty.",

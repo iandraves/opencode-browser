@@ -68,7 +68,12 @@ const sections = [
 for (const item of [...licenses.values()].toSorted((left, right) =>
   compare([...left.names].join(", "), [...right.names].join(", ")),
 )) {
-  sections.push("", `For: ${[...item.names].toSorted().join(", ")}`, `Files: ${[...item.files].toSorted().join(", ")}`, "")
+  sections.push(
+    "",
+    `For: ${[...item.names].toSorted().join(", ")}`,
+    `Files: ${[...item.files].toSorted().join(", ")}`,
+    "",
+  )
   sections.push(item.content)
 }
 
@@ -79,7 +84,6 @@ for (const name of ["COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT"]) {
 
 sections.push("", "@bjorn3/browser_wasi_shim 0.4.2", "--------------------------------", "")
 sections.push(normalize(await Bun.file(join(shimRoot, "LICENSE-MIT")).text()))
-sections.push("", normalize(await Bun.file(new URL("./micropython/THIRD_PARTY_NOTICES.txt", import.meta.url)).text()))
 
 await Bun.write(output, `${sections.join("\n")}\n`)
 console.log(`Generated ${output} (${packages.length} Cargo packages)`)

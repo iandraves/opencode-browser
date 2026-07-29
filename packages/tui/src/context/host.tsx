@@ -17,6 +17,7 @@ export type TuiHost = Readonly<{
     cursorBlinking: boolean
     interactivePermissions: boolean
     nativeSelection: boolean
+    fullSessionHistory: boolean
   }>
   system: Readonly<{
     os: string
